@@ -155,6 +155,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
                 "008_run_cancellation.sql",
                 "009_tenant_quotas.sql",
                 "010_idempotency_keys.sql",
+                "011_run_leases.sql",
             ],
         )
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from agent_harness.core.errors import (
@@ -307,6 +307,39 @@ class InMemoryStorage(StorageBackend):
             usage.updated_at = utc_now()
             self._tenant_usage[key] = usage
             return copy.deepcopy(usage)
+
+    async def claim_pending_run(
+        self, worker_id: str, lease_seconds: int
+    ) -> RunState | None:
+        async with self._lock:
+            now = utc_now()
+            candidates = [
+                run
+                for run in self._runs.values()
+                if run.status == RunStatus.PENDING
+                or (
+                    run.status == RunStatus.RUNNING
+                    and run.lease_expires_at is not None
+                    and run.lease_expires_at < now
+                )
+            ]
+            if not candidates:
+                return None
+            run = min(candidates, key=lambda item: item.started_at)
+            run.status = RunStatus.RUNNING
+            run.lease_owner = worker_id
+            run.lease_expires_at = now + timedelta(seconds=lease_seconds)
+            run.attempts += 1
+            run.updated_at = now
+            return copy.deepcopy(run)
+
+    async def release_run_lease(self, run_id: str, worker_id: str) -> None:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None and run.lease_owner == worker_id:
+                run.lease_owner = None
+                run.lease_expires_at = None
+                run.updated_at = utc_now()
 
     async def request_run_cancel(self, run_id: str) -> bool:
         async with self._lock:

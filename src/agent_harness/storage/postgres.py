@@ -473,9 +473,9 @@ class PostgresStorage(StorageBackend):
                     run_id, session_id, status, model, current_step, version,
                     input_text, final_output, error_code, error_message,
                     usage_json, metadata, started_at, updated_at, completed_at,
-                    cancel_requested, cancelled_at
+                    cancel_requested, cancelled_at, lease_owner, lease_expires_at, attempts
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $17)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20)
                 """,
                 run.run_id,
                 run.session_id,
@@ -494,6 +494,9 @@ class PostgresStorage(StorageBackend):
                 run.completed_at,
                 run.cancel_requested,
                 run.cancelled_at,
+                run.lease_owner,
+                run.lease_expires_at,
+                run.attempts,
             )
         return run
 
@@ -522,8 +525,11 @@ class PostgresStorage(StorageBackend):
                         updated_at = $10,
                         completed_at = $11,
                         cancel_requested = $12,
-                        cancelled_at = $13
-                    WHERE run_id = $1 AND version = $14
+                        cancelled_at = $13,
+                        lease_owner = $14,
+                        lease_expires_at = $15,
+                        attempts = $16
+                    WHERE run_id = $1 AND version = $17
                     RETURNING version
                     """,
                     run.run_id,
@@ -539,6 +545,9 @@ class PostgresStorage(StorageBackend):
                     run.completed_at,
                     run.cancel_requested,
                     run.cancelled_at,
+                    run.lease_owner,
+                    run.lease_expires_at,
+                    run.attempts,
                     expected_version,
                 )
                 if row is None:
@@ -562,7 +571,10 @@ class PostgresStorage(StorageBackend):
                         updated_at = $10,
                         completed_at = $11,
                         cancel_requested = $12,
-                        cancelled_at = $13
+                        cancelled_at = $13,
+                        lease_owner = $14,
+                        lease_expires_at = $15,
+                        attempts = $16
                     WHERE run_id = $1
                     RETURNING version
                     """,
@@ -579,6 +591,9 @@ class PostgresStorage(StorageBackend):
                     run.completed_at,
                     run.cancel_requested,
                     run.cancelled_at,
+                    run.lease_owner,
+                    run.lease_expires_at,
+                    run.attempts,
                 )
                 if row is None:
                     raise NotFoundError(f"Run '{run.run_id}' not found")
@@ -594,7 +609,7 @@ class PostgresStorage(StorageBackend):
                 SELECT run_id, session_id, status, model, current_step, version,
                        input_text, final_output, error_code, error_message,
                        usage_json, metadata, started_at, updated_at, completed_at,
-                       cancel_requested, cancelled_at
+                       cancel_requested, cancelled_at, lease_owner, lease_expires_at, attempts
                 FROM harness_runs
                 WHERE run_id = $1
                 """,
@@ -772,6 +787,54 @@ class PostgresStorage(StorageBackend):
                 tokens_delta,
             )
         return self._row_to_tenant_usage(row)
+
+    async def claim_pending_run(
+        self, worker_id: str, lease_seconds: int
+    ) -> RunState | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH candidate AS (
+                    SELECT run_id
+                    FROM harness_runs
+                    WHERE status = 'pending'
+                       OR (
+                           status = 'running'
+                           AND lease_expires_at IS NOT NULL
+                           AND lease_expires_at < NOW()
+                       )
+                    ORDER BY started_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE harness_runs r
+                SET status = 'running',
+                    lease_owner = $1,
+                    lease_expires_at = NOW() + ($2 * INTERVAL '1 second'),
+                    attempts = r.attempts + 1,
+                    updated_at = NOW()
+                FROM candidate c
+                WHERE r.run_id = c.run_id
+                RETURNING r.*
+                """,
+                worker_id,
+                lease_seconds,
+            )
+        return self._row_to_run(row) if row is not None else None
+
+    async def release_run_lease(self, run_id: str, worker_id: str) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE harness_runs
+                SET lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
+                WHERE run_id = $1 AND lease_owner = $2
+                """,
+                run_id,
+                worker_id,
+            )
 
     async def request_run_cancel(self, run_id: str) -> bool:
         pool = self._require_pool()
@@ -1058,6 +1121,9 @@ class PostgresStorage(StorageBackend):
             completed_at=row["completed_at"],
             cancel_requested=bool(row["cancel_requested"]),
             cancelled_at=row["cancelled_at"],
+            lease_owner=row["lease_owner"],
+            lease_expires_at=row["lease_expires_at"],
+            attempts=int(row["attempts"]),
         )
 
     @staticmethod

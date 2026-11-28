@@ -210,6 +210,18 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
             await self.storage.get_idempotency_record("acme", "run.create", "pg-key")
         )
 
+        pending = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.PENDING)
+        )
+        claimed = await self.storage.claim_pending_run("worker-a", 30)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.run_id, pending.run_id)
+        self.assertEqual(claimed.lease_owner, "worker-a")
+        self.assertIsNone(await self.storage.claim_pending_run("worker-b", 30))
+        await self.storage.release_run_lease(pending.run_id, "worker-a")
+        released = await self.storage.get_run(pending.run_id)
+        self.assertIsNone(released.lease_owner)
+
         self.assertTrue(await self.storage.request_run_cancel(run.run_id))
         cancelled_run = await self.storage.get_run(run.run_id)
         self.assertIsNotNone(cancelled_run.cancel_requested)

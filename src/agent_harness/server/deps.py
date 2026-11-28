@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from agent_harness.config import HarnessSettings, load_settings
 from agent_harness.core.engine import AgentRuntime
+from agent_harness.core.worker import RunWorker
 from agent_harness.core.middleware import (
     AuditLogMiddleware,
     Middleware,
@@ -29,11 +30,23 @@ class HarnessContainer:
     provider: ModelProvider
     tool_registry: ToolRegistry
     runtime: AgentRuntime
+    worker: RunWorker | None = None
 
     async def startup(self) -> None:
         await self.storage.initialize()
+        if self.settings.worker_enabled:
+            self.worker = RunWorker(
+                self.runtime,
+                self.storage,
+                poll_interval=self.settings.worker_poll_interval,
+                lease_seconds=self.settings.worker_lease_seconds,
+            )
+            await self.worker.start()
 
     async def shutdown(self) -> None:
+        if self.worker is not None:
+            await self.worker.stop()
+            self.worker = None
         await self.provider.aclose()
         await self.storage.close()
 

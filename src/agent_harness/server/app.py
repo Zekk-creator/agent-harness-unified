@@ -446,6 +446,22 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return {**session.to_dict(), "messages": [m.to_dict() for m in messages]}
 
     # --- Runs ---
+    @app.post("/v1/runs/async", status_code=202)
+    async def enqueue_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
+        session = await get_session_for_request(req.session_id, request)
+        await enforce_run_quota(session.tenant_id)
+        reserved_run_id, existing = await claim_idempotency(request, session, req)
+        if existing is not None:
+            return existing.to_dict()
+        run_state = await app_container.runtime.enqueue_run(
+            session_id=req.session_id,
+            user_input=req.input,
+            model=req.model,
+            metadata=req.metadata,
+            run_id=reserved_run_id,
+        )
+        return run_state.to_dict()
+
     @app.post("/v1/runs")
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)

@@ -1,0 +1,93 @@
+"""Background worker that claims PENDING runs with DB leases and executes them."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from agent_harness.core.engine import AgentRuntime
+from agent_harness.core.types import RunState, RunStatus, new_id, utc_now
+from agent_harness.storage.base import StorageBackend
+
+logger = logging.getLogger(__name__)
+
+TERMINAL_STATUSES = {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}
+
+
+class RunWorker:
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        storage: StorageBackend,
+        *,
+        worker_id: str | None = None,
+        poll_interval: float = 0.5,
+        lease_seconds: int = 300,
+    ) -> None:
+        self.runtime = runtime
+        self.storage = storage
+        self.worker_id = worker_id or new_id("worker")
+        self.poll_interval = poll_interval
+        self.lease_seconds = lease_seconds
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop.clear()
+            self._task = asyncio.create_task(self._loop(), name=self.worker_id)
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task is not None:
+            await self._task
+            self._task = None
+
+    async def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                run_state = await self.storage.claim_pending_run(
+                    self.worker_id, self.lease_seconds
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("worker %s failed to claim run", self.worker_id)
+                await self._sleep(self.poll_interval)
+                continue
+
+            if run_state is None:
+                await self._sleep(self.poll_interval)
+                continue
+
+            await self._execute(run_state)
+
+    async def _sleep(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _execute(self, run_state: RunState) -> None:
+        try:
+            async for _ in self.runtime.stream_existing_run(run_id=run_state.run_id):
+                pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("worker %s failed run %s", self.worker_id, run_state.run_id)
+            try:
+                current = await self.storage.get_run(run_state.run_id)
+                if current is not None and current.status not in TERMINAL_STATUSES:
+                    current.status = RunStatus.FAILED
+                    current.error_code = "WORKER_ERROR"
+                    current.error_message = f"{type(exc).__name__}: {exc}"
+                    current.completed_at = utc_now()
+                    await self.storage.update_run(current)
+            except Exception:
+                logger.exception("worker failed to mark run %s failed", run_state.run_id)
+        finally:
+            try:
+                await self.storage.release_run_lease(run_state.run_id, self.worker_id)
+            except Exception:
+                logger.warning("worker failed to release lease for %s", run_state.run_id)

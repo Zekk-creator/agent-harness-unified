@@ -103,6 +103,15 @@ class StorageBackend(ABC):
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
 
+    # --- Background worker leases / queue ---
+    @abstractmethod
+    async def claim_pending_run(
+        self, worker_id: str, lease_seconds: int
+    ) -> RunState | None: ...
+
+    @abstractmethod
+    async def release_run_lease(self, run_id: str, worker_id: str) -> None: ...
+
     # --- API idempotency ---
     @abstractmethod
     async def get_idempotency_record(

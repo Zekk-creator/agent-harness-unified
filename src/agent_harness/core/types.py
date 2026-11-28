@@ -401,6 +401,9 @@ class RunState:
     pending_approval_id: str | None = None
     cancel_requested: bool = False
     cancelled_at: datetime | None = None
+    lease_owner: str | None = None
+    lease_expires_at: datetime | None = None
+    attempts: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
@@ -423,6 +426,9 @@ class RunState:
             "pending_approval_id": self.pending_approval_id,
             "cancel_requested": self.cancel_requested,
             "cancelled_at": self.cancelled_at.isoformat() if self.cancelled_at else None,
+            "lease_owner": self.lease_owner,
+            "lease_expires_at": self.lease_expires_at.isoformat() if self.lease_expires_at else None,
+            "attempts": self.attempts,
             "metadata": self.metadata,
             "started_at": self.started_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),

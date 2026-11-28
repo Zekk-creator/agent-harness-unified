@@ -143,6 +143,73 @@ class AgentRuntime:
             raise NotFoundError(f"Run '{run_id_holder[0]}' not found")
         return await self.render_run_state(loaded)
 
+    async def enqueue_run(
+        self,
+        *,
+        session_id: str,
+        user_input: str,
+        model: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
+    ) -> RunState:
+        """把 run 放入 PENDING 队列，由后台 worker 执行。"""
+        session = await self.storage.get_session(session_id)
+        if session is None:
+            raise NotFoundError(f"Session '{session_id}' not found")
+        run_state = RunState(
+            run_id=run_id or new_id("run"),
+            session_id=session_id,
+            status=RunStatus.PENDING,
+            model=model or self.provider.default_model,
+            input_text=user_input,
+            metadata=dict(metadata or {}),
+        )
+        run_state = await self.storage.create_run(run_state)
+        vault = self._load_vault(session)
+        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
+        await self.storage.append_message(
+            session_id,
+            Message(role=Role.USER, content=safe_user_input),
+            run_id=run_state.run_id,
+        )
+        await self._persist_vault(session_id, vault)
+        return run_state
+
+    async def stream_existing_run(
+        self, *, run_id: str, temperature: float = 0.2
+    ) -> AsyncIterator[StreamEvent]:
+        """执行一个已存在（PENDING/RUNNING）的 run，供后台 worker 调用。"""
+        run_state = await self.storage.get_run(run_id)
+        if run_state is None:
+            raise NotFoundError(f"Run '{run_id}' not found")
+        session = await self.storage.get_session(run_state.session_id)
+        if session is None:
+            raise NotFoundError(f"Session '{run_state.session_id}' not found")
+        if run_state.status in {
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+            RunStatus.WAITING_APPROVAL,
+        }:
+            raise HarnessError(
+                f"Run '{run_id}' is not executable in status '{run_state.status.value}'",
+                code="INVALID_RUN_STATE",
+            )
+        if run_state.status == RunStatus.PENDING:
+            run_state.status = RunStatus.RUNNING
+            run_state = await self.storage.update_run(run_state)
+
+        vault = self._load_vault(session)
+        async for event in self._execute_loop(
+            run_state=run_state,
+            session=session,
+            vault=vault,
+            system_prompt=session.system_prompt,
+            temperature=temperature,
+            approved_tool_call_ids=set(),
+        ):
+            yield event
+
     async def stream_run(
         self,
         *,

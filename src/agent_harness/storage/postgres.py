@@ -1,0 +1,649 @@
+"""Production PostgreSQL StorageBackend powered by asyncpg."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from agent_harness.core.errors import ConcurrencyConflictError, HarnessError, NotFoundError
+from agent_harness.core.types import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalStatus,
+    Checkpoint,
+    Message,
+    RiskLevel,
+    Role,
+    RunState,
+    RunStatus,
+    Session,
+    ToolCall,
+    TraceSpan,
+    Usage,
+    utc_now,
+)
+from agent_harness.storage.base import StorageBackend
+
+
+def _decode_jsonb(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        return json.loads(value)
+    return default
+
+
+class PostgresStorage(StorageBackend):
+    """Async PostgreSQL persistence layer with pooling, JSONB state, and optimistic locking."""
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        min_pool_size: int = 2,
+        max_pool_size: int = 10,
+        command_timeout: float = 30.0,
+        pool: Any | None = None,
+    ) -> None:
+        self.dsn = dsn
+        self.min_pool_size = min_pool_size
+        self.max_pool_size = max_pool_size
+        self.command_timeout = command_timeout
+        self._pool = pool
+        self._owns_pool = pool is None
+
+    async def initialize(self) -> None:
+        if self._pool is not None:
+            return
+        try:
+            import asyncpg  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise HarnessError(
+                "asyncpg is required for PostgresStorage. Install with: pip install asyncpg",
+                code="MISSING_DEPENDENCY",
+            ) from exc
+
+        self._pool = await asyncpg.create_pool(
+            dsn=self.dsn,
+            min_size=self.min_pool_size,
+            max_size=self.max_pool_size,
+            command_timeout=self.command_timeout,
+        )
+
+    async def close(self) -> None:
+        if self._pool is not None and self._owns_pool:
+            await self._pool.close()
+            self._pool = None
+
+    def _require_pool(self) -> Any:
+        if self._pool is None:
+            raise HarnessError("PostgresStorage is not initialized. Call initialize() first.")
+        return self._pool
+
+    async def healthcheck(self) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            val = await conn.fetchval("SELECT 1")
+            return val == 1
+
+    async def apply_migrations(self, migrations_dir: str | Path) -> list[str]:
+        """Execute all .sql files in migrations_dir in lexical order inside a transaction."""
+        pool = self._require_pool()
+        path = Path(migrations_dir)
+        sql_files = sorted(path.glob("*.sql"))
+        applied: list[str] = []
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                for sql_file in sql_files:
+                    sql = sql_file.read_text(encoding="utf-8")
+                    await conn.execute(sql)
+                    applied.append(sql_file.name)
+        return applied
+
+    # --- Sessions ---
+    async def create_session(self, session: Session) -> Session:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_sessions (
+                    session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+                """,
+                session.session_id,
+                session.tenant_id,
+                session.user_id,
+                session.title,
+                session.system_prompt,
+                json.dumps(session.metadata, ensure_ascii=False),
+                session.created_at,
+                session.updated_at,
+            )
+        return session
+
+    async def get_session(self, session_id: str) -> Session | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+                FROM harness_sessions
+                WHERE session_id = $1
+                """,
+                session_id,
+            )
+        return self._row_to_session(row) if row else None
+
+    async def list_sessions(
+        self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
+    ) -> list[Session]:
+        pool = self._require_pool()
+        conditions: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            params.append(tenant_id)
+            conditions.append(f"tenant_id = ${len(params)}")
+        if user_id is not None:
+            params.append(user_id)
+            conditions.append(f"user_id = ${len(params)}")
+        params.append(limit)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        sql = f"""
+            SELECT session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+            FROM harness_sessions
+            {where_clause}
+            ORDER BY updated_at DESC
+            LIMIT ${len(params)}
+        """
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, *params)
+        return [self._row_to_session(r) for r in rows]
+
+    # --- Messages ---
+    async def append_message(
+        self, session_id: str, message: Message, *, run_id: str | None = None
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                next_seq = await conn.fetchval(
+                    "SELECT COALESCE(MAX(seq_no), 0) + 1 FROM harness_messages WHERE session_id = $1",
+                    session_id,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO harness_messages (
+                        message_id, session_id, run_id, seq_no, role, content,
+                        name, tool_call_id, tool_calls_json, pinned, metadata, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12)
+                    """,
+                    message.message_id,
+                    session_id,
+                    run_id,
+                    int(next_seq),
+                    message.role.value,
+                    message.content,
+                    message.name,
+                    message.tool_call_id,
+                    json.dumps([tc.to_dict() for tc in message.tool_calls], ensure_ascii=False),
+                    message.pinned,
+                    json.dumps(message.metadata, ensure_ascii=False),
+                    message.created_at,
+                )
+                await conn.execute(
+                    "UPDATE harness_sessions SET updated_at = $2 WHERE session_id = $1",
+                    session_id,
+                    utc_now(),
+                )
+
+    async def list_messages(self, session_id: str) -> list[Message]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
+                       pinned, metadata, created_at
+                FROM harness_messages
+                WHERE session_id = $1
+                ORDER BY seq_no ASC
+                """,
+                session_id,
+            )
+        return [self._row_to_message(r) for r in rows]
+
+    # --- Runs & Checkpoints ---
+    async def create_run(self, run: RunState) -> RunState:
+        pool = self._require_pool()
+        run_meta = {
+            **run.metadata,
+            "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
+            "_pending_approval_id": run.pending_approval_id,
+        }
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_runs (
+                    run_id, session_id, status, model, current_step, version,
+                    input_text, final_output, error_code, error_message,
+                    usage_json, metadata, started_at, updated_at, completed_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15)
+                """,
+                run.run_id,
+                run.session_id,
+                run.status.value,
+                run.model,
+                run.current_step,
+                run.version,
+                run.input_text,
+                run.final_output,
+                run.error_code,
+                run.error_message,
+                json.dumps(run.usage.to_dict(), ensure_ascii=False),
+                json.dumps(run_meta, ensure_ascii=False),
+                run.started_at,
+                run.updated_at,
+                run.completed_at,
+            )
+        return run
+
+    async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
+        pool = self._require_pool()
+        now = utc_now()
+        run_meta = {
+            **run.metadata,
+            "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
+            "_pending_approval_id": run.pending_approval_id,
+        }
+        async with pool.acquire() as conn:
+            if expected_version is not None:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE harness_runs
+                    SET status = $2,
+                        model = $3,
+                        current_step = $4,
+                        version = version + 1,
+                        final_output = $5,
+                        error_code = $6,
+                        error_message = $7,
+                        usage_json = $8::jsonb,
+                        metadata = $9::jsonb,
+                        updated_at = $10,
+                        completed_at = $11
+                    WHERE run_id = $1 AND version = $12
+                    RETURNING version
+                    """,
+                    run.run_id,
+                    run.status.value,
+                    run.model,
+                    run.current_step,
+                    run.final_output,
+                    run.error_code,
+                    run.error_message,
+                    json.dumps(run.usage.to_dict(), ensure_ascii=False),
+                    json.dumps(run_meta, ensure_ascii=False),
+                    now,
+                    run.completed_at,
+                    expected_version,
+                )
+                if row is None:
+                    raise ConcurrencyConflictError(
+                        f"Optimistic lock failed for run '{run.run_id}' at expected version {expected_version}"
+                    )
+                run.version = int(row["version"])
+            else:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE harness_runs
+                    SET status = $2,
+                        model = $3,
+                        current_step = $4,
+                        version = version + 1,
+                        final_output = $5,
+                        error_code = $6,
+                        error_message = $7,
+                        usage_json = $8::jsonb,
+                        metadata = $9::jsonb,
+                        updated_at = $10,
+                        completed_at = $11
+                    WHERE run_id = $1
+                    RETURNING version
+                    """,
+                    run.run_id,
+                    run.status.value,
+                    run.model,
+                    run.current_step,
+                    run.final_output,
+                    run.error_code,
+                    run.error_message,
+                    json.dumps(run.usage.to_dict(), ensure_ascii=False),
+                    json.dumps(run_meta, ensure_ascii=False),
+                    now,
+                    run.completed_at,
+                )
+                if row is None:
+                    raise NotFoundError(f"Run '{run.run_id}' not found")
+                run.version = int(row["version"])
+        run.updated_at = now
+        return run
+
+    async def get_run(self, run_id: str) -> RunState | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT run_id, session_id, status, model, current_step, version,
+                       input_text, final_output, error_code, error_message,
+                       usage_json, metadata, started_at, updated_at, completed_at
+                FROM harness_runs
+                WHERE run_id = $1
+                """,
+                run_id,
+            )
+        return self._row_to_run(row) if row else None
+
+    async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_checkpoints (
+                    checkpoint_id, run_id, session_id, step, status, state_json, created_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+                ON CONFLICT (run_id, step) DO UPDATE
+                SET checkpoint_id = EXCLUDED.checkpoint_id,
+                    status = EXCLUDED.status,
+                    state_json = EXCLUDED.state_json,
+                    created_at = EXCLUDED.created_at
+                """,
+                checkpoint.checkpoint_id,
+                checkpoint.run_id,
+                checkpoint.session_id,
+                checkpoint.step,
+                checkpoint.status.value,
+                json.dumps(checkpoint.state, ensure_ascii=False),
+                checkpoint.created_at,
+            )
+
+    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT checkpoint_id, run_id, session_id, step, status, state_json, created_at
+                FROM harness_checkpoints
+                WHERE run_id = $1
+                ORDER BY step ASC
+                """,
+                run_id,
+            )
+        return [self._row_to_checkpoint(r) for r in rows]
+
+    async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT checkpoint_id, run_id, session_id, step, status, state_json, created_at
+                FROM harness_checkpoints
+                WHERE run_id = $1
+                ORDER BY step DESC
+                LIMIT 1
+                """,
+                run_id,
+            )
+        return self._row_to_checkpoint(row) if row else None
+
+    # --- Approvals ---
+    async def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_approvals (
+                    approval_id, run_id, session_id, step, tool_call_id, tool_name,
+                    arguments_json, risk_level, reason, status, reviewer, review_comment,
+                    created_at, decided_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)
+                """,
+                approval.approval_id,
+                approval.run_id,
+                approval.session_id,
+                approval.step,
+                approval.tool_call_id,
+                approval.tool_name,
+                json.dumps(approval.arguments, ensure_ascii=False),
+                approval.risk_level.value,
+                approval.reason,
+                approval.status.value,
+                approval.reviewer,
+                approval.review_comment,
+                approval.created_at,
+                approval.decided_at,
+            )
+        return approval
+
+    async def get_approval(self, approval_id: str) -> ApprovalRequest | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
+                       arguments_json, risk_level, reason, status, reviewer, review_comment,
+                       created_at, decided_at
+                FROM harness_approvals
+                WHERE approval_id = $1
+                """,
+                approval_id,
+            )
+        return self._row_to_approval(row) if row else None
+
+    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            if run_id is not None:
+                rows = await conn.fetch(
+                    """
+                    SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
+                           arguments_json, risk_level, reason, status, reviewer, review_comment,
+                           created_at, decided_at
+                    FROM harness_approvals
+                    WHERE run_id = $1
+                    ORDER BY created_at ASC
+                    """,
+                    run_id,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
+                           arguments_json, risk_level, reason, status, reviewer, review_comment,
+                           created_at, decided_at
+                    FROM harness_approvals
+                    ORDER BY created_at ASC
+                    """
+                )
+        return [self._row_to_approval(r) for r in rows]
+
+    async def decide_approval(
+        self, approval_id: str, decision: ApprovalDecision
+    ) -> ApprovalRequest:
+        pool = self._require_pool()
+        new_status = ApprovalStatus.APPROVED.value if decision.approved else ApprovalStatus.REJECTED.value
+        now = utc_now()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_approvals
+                SET status = $2,
+                    reviewer = $3,
+                    review_comment = $4,
+                    decided_at = $5
+                WHERE approval_id = $1 AND status = 'pending'
+                RETURNING approval_id, run_id, session_id, step, tool_call_id, tool_name,
+                          arguments_json, risk_level, reason, status, reviewer, review_comment,
+                          created_at, decided_at
+                """,
+                approval_id,
+                new_status,
+                decision.reviewer,
+                decision.comment,
+                now,
+            )
+        if row is None:
+            existing = await self.get_approval(approval_id)
+            if existing is None:
+                raise NotFoundError(f"Approval '{approval_id}' not found")
+            raise ConcurrencyConflictError(
+                f"Approval '{approval_id}' already decided with status '{existing.status.value}'"
+            )
+        return self._row_to_approval(row)
+
+    # --- Traces ---
+    async def save_trace_span(self, span: TraceSpan) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_trace_spans (
+                    span_id, trace_id, parent_span_id, run_id, name, kind,
+                    status, attributes_json, started_at, ended_at, duration_ms
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)
+                """,
+                span.span_id,
+                span.trace_id,
+                span.parent_span_id,
+                span.run_id,
+                span.name,
+                span.kind,
+                span.status,
+                json.dumps(span.attributes, ensure_ascii=False, default=str),
+                span.started_at,
+                span.ended_at,
+                span.duration_ms,
+            )
+
+    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT span_id, trace_id, parent_span_id, run_id, name, kind,
+                       status, attributes_json, started_at, ended_at, duration_ms
+                FROM harness_trace_spans
+                WHERE run_id = $1
+                ORDER BY started_at ASC
+                """,
+                run_id,
+            )
+        return [self._row_to_span(r) for r in rows]
+
+    # --- Row Mappers ---
+    @staticmethod
+    def _row_to_session(row: Any) -> Session:
+        return Session(
+            session_id=row["session_id"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            title=row["title"],
+            system_prompt=row["system_prompt"],
+            metadata=_decode_jsonb(row["metadata"], {}),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_message(row: Any) -> Message:
+        raw_tcs = _decode_jsonb(row["tool_calls_json"], [])
+        return Message(
+            message_id=row["message_id"],
+            role=Role(row["role"]),
+            content=row["content"],
+            name=row["name"],
+            tool_call_id=row["tool_call_id"],
+            tool_calls=[ToolCall.from_dict(tc) for tc in raw_tcs],
+            pinned=bool(row["pinned"]),
+            metadata=_decode_jsonb(row["metadata"], {}),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_run(row: Any) -> RunState:
+        meta = dict(_decode_jsonb(row["metadata"], {}))
+        pending_tcs = [ToolCall.from_dict(tc) for tc in meta.pop("_pending_tool_calls", [])]
+        pending_appr = meta.pop("_pending_approval_id", None)
+        return RunState(
+            run_id=row["run_id"],
+            session_id=row["session_id"],
+            status=RunStatus(row["status"]),
+            model=row["model"],
+            current_step=int(row["current_step"]),
+            version=int(row["version"]),
+            input_text=row["input_text"],
+            final_output=row["final_output"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            usage=Usage.from_dict(_decode_jsonb(row["usage_json"], {})),
+            pending_tool_calls=pending_tcs,
+            pending_approval_id=pending_appr,
+            metadata=meta,
+            started_at=row["started_at"],
+            updated_at=row["updated_at"],
+            completed_at=row["completed_at"],
+        )
+
+    @staticmethod
+    def _row_to_checkpoint(row: Any) -> Checkpoint:
+        return Checkpoint(
+            checkpoint_id=row["checkpoint_id"],
+            run_id=row["run_id"],
+            session_id=row["session_id"],
+            step=int(row["step"]),
+            status=RunStatus(row["status"]),
+            state=_decode_jsonb(row["state_json"], {}),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_approval(row: Any) -> ApprovalRequest:
+        return ApprovalRequest(
+            approval_id=row["approval_id"],
+            run_id=row["run_id"],
+            session_id=row["session_id"],
+            step=int(row["step"]),
+            tool_call_id=row["tool_call_id"],
+            tool_name=row["tool_name"],
+            arguments=_decode_jsonb(row["arguments_json"], {}),
+            risk_level=RiskLevel(row["risk_level"]),
+            reason=row["reason"],
+            status=ApprovalStatus(row["status"]),
+            reviewer=row["reviewer"],
+            review_comment=row["review_comment"],
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+        )
+
+    @staticmethod
+    def _row_to_span(row: Any) -> TraceSpan:
+        return TraceSpan(
+            span_id=row["span_id"],
+            trace_id=row["trace_id"],
+            parent_span_id=row["parent_span_id"],
+            run_id=row["run_id"],
+            name=row["name"],
+            kind=row["kind"],
+            status=row["status"],
+            attributes=_decode_jsonb(row["attributes_json"], {}),
+            started_at=row["started_at"],
+            ended_at=row["ended_at"],
+            duration_ms=row["duration_ms"],
+        )

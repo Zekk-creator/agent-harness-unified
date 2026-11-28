@@ -1,0 +1,124 @@
+"""Tests for PostgreSQL SQL schema and PostgresStorage asyncpg persistence logic."""
+
+from __future__ import annotations
+
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from agent_harness.core.errors import ConcurrencyConflictError
+from agent_harness.core.types import (
+    Checkpoint,
+    RunState,
+    RunStatus,
+    Session,
+    utc_now,
+)
+from agent_harness.storage.postgres import PostgresStorage
+
+
+class _FakeTransaction:
+    async def __aenter__(self) -> "_FakeTransaction":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+
+class _FakeConn:
+    def __init__(self) -> None:
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+        self.fetchrow_results: list[Any] = []
+        self.fetchval_results: list[Any] = []
+        self.fetch_results: list[Any] = []
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.executed.append((sql.strip(), args))
+        return "OK"
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        self.executed.append((sql.strip(), args))
+        return self.fetchval_results.pop(0) if self.fetchval_results else 1
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        self.executed.append((sql.strip(), args))
+        return self.fetchrow_results.pop(0) if self.fetchrow_results else None
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        self.executed.append((sql.strip(), args))
+        return self.fetch_results.pop(0) if self.fetch_results else []
+
+
+class _FakePool:
+    def __init__(self, conn: _FakeConn) -> None:
+        self.conn = conn
+
+    @asynccontextmanager
+    async def acquire(self) -> Any:
+        yield self.conn
+
+    async def close(self) -> None:
+        return None
+
+
+class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
+    def test_migration_sql_defines_all_core_tables(self) -> None:
+        sql_path = Path(__file__).resolve().parents[1] / "migrations" / "001_init.sql"
+        sql = sql_path.read_text(encoding="utf-8")
+        for table in [
+            "harness_sessions",
+            "harness_runs",
+            "harness_messages",
+            "harness_checkpoints",
+            "harness_approvals",
+            "harness_trace_spans",
+        ]:
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
+
+    async def test_postgres_storage_session_run_optimistic_lock_and_checkpoint(self) -> None:
+        conn = _FakeConn()
+        pool = _FakePool(conn)
+        storage = PostgresStorage("postgresql://harness:harness@localhost/test", pool=pool)
+
+        self.assertTrue(await storage.healthcheck())
+
+        sess = Session(session_id="sess_pg_1", tenant_id="acme", user_id="u1", title="PG Test")
+        await storage.create_session(sess)
+        self.assertIn("INSERT INTO harness_sessions", conn.executed[-1][0])
+
+        # Test optimistic lock success
+        run = RunState(run_id="run_pg_1", session_id="sess_pg_1", status=RunStatus.RUNNING, version=1)
+        await storage.create_run(run)
+        conn.fetchrow_results.append({"version": 2})
+        updated = await storage.update_run(run, expected_version=1)
+        self.assertEqual(updated.version, 2)
+
+        # Test optimistic lock conflict (DB returns no row)
+        conn.fetchrow_results.append(None)
+        with self.assertRaises(ConcurrencyConflictError):
+            await storage.update_run(updated, expected_version=1)
+
+        # Test checkpoint upsert
+        ckpt = Checkpoint(
+            run_id="run_pg_1",
+            session_id="sess_pg_1",
+            step=1,
+            status=RunStatus.RUNNING,
+            state={"step": 1},
+            created_at=utc_now(),
+        )
+        await storage.save_checkpoint(ckpt)
+        self.assertIn("ON CONFLICT (run_id, step) DO UPDATE", conn.executed[-1][0])
+
+        # Test migration execution
+        migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+        applied = await storage.apply_migrations(migrations_dir)
+        self.assertEqual(applied, ["001_init.sql"])
+
+
+if __name__ == "__main__":
+    unittest.main()

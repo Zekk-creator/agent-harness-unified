@@ -1,0 +1,37 @@
+"""Pydantic request/response schemas (compatible with both Pydantic v1 and v2)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional
+
+from pydantic import BaseModel, Field
+
+
+class CreateSessionRequest(BaseModel):
+    tenant_id: str = "default"
+    user_id: str = "anonymous"
+    title: str = ""
+    system_prompt: str = "You are a reliable enterprise AI assistant."
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateRunRequest(BaseModel):
+    session_id: str
+    input: str
+    model: Optional[str] = None
+    temperature: float = 0.2
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DecideApprovalRequest(BaseModel):
+    approved: bool
+    reviewer: str = "operator"
+    comment: str = ""
+
+
+class ResumeRunRequest(BaseModel):
+    approval_id: Optional[str] = None
+    approved: Optional[bool] = None
+    reviewer: str = "operator"
+    comment: str = ""
+    temperature: float = 0.2

@@ -1,0 +1,157 @@
+"""Async-safe InMemoryStorage backend for local development and unit testing."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+
+from agent_harness.core.errors import ConcurrencyConflictError, NotFoundError
+from agent_harness.core.types import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalStatus,
+    Checkpoint,
+    Message,
+    RunState,
+    Session,
+    TraceSpan,
+    utc_now,
+)
+from agent_harness.storage.base import StorageBackend
+
+
+class InMemoryStorage(StorageBackend):
+    """In-memory implementation of StorageBackend with optimistic locking semantics."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._sessions: dict[str, Session] = {}
+        self._messages: dict[str, list[Message]] = {}
+        self._runs: dict[str, RunState] = {}
+        self._checkpoints: dict[str, list[Checkpoint]] = {}
+        self._approvals: dict[str, ApprovalRequest] = {}
+        self._spans: dict[str, list[TraceSpan]] = {}
+
+    async def create_session(self, session: Session) -> Session:
+        async with self._lock:
+            stored = copy.deepcopy(session)
+            self._sessions[stored.session_id] = stored
+            self._messages.setdefault(stored.session_id, [])
+            return copy.deepcopy(stored)
+
+    async def get_session(self, session_id: str) -> Session | None:
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            return copy.deepcopy(sess) if sess else None
+
+    async def list_sessions(
+        self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
+    ) -> list[Session]:
+        async with self._lock:
+            items = list(self._sessions.values())
+            if tenant_id is not None:
+                items = [s for s in items if s.tenant_id == tenant_id]
+            if user_id is not None:
+                items = [s for s in items if s.user_id == user_id]
+            items.sort(key=lambda s: s.updated_at, reverse=True)
+            return [copy.deepcopy(s) for s in items[:limit]]
+
+    async def append_message(
+        self, session_id: str, message: Message, *, run_id: str | None = None
+    ) -> None:
+        async with self._lock:
+            if session_id not in self._sessions:
+                raise NotFoundError(f"Session '{session_id}' not found")
+            self._messages.setdefault(session_id, []).append(copy.deepcopy(message))
+            self._sessions[session_id].updated_at = utc_now()
+
+    async def list_messages(self, session_id: str) -> list[Message]:
+        async with self._lock:
+            return [copy.deepcopy(m) for m in self._messages.get(session_id, [])]
+
+    async def create_run(self, run: RunState) -> RunState:
+        async with self._lock:
+            stored = copy.deepcopy(run)
+            self._runs[stored.run_id] = stored
+            return copy.deepcopy(stored)
+
+    async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
+        async with self._lock:
+            existing = self._runs.get(run.run_id)
+            if existing is None:
+                raise NotFoundError(f"Run '{run.run_id}' not found")
+            if expected_version is not None and existing.version != expected_version:
+                raise ConcurrencyConflictError(
+                    f"Run '{run.run_id}' version mismatch: expected {expected_version}, got {existing.version}"
+                )
+            updated = copy.deepcopy(run)
+            updated.version = existing.version + 1
+            updated.updated_at = utc_now()
+            self._runs[updated.run_id] = updated
+            return copy.deepcopy(updated)
+
+    async def get_run(self, run_id: str) -> RunState | None:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            return copy.deepcopy(run) if run else None
+
+    async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
+        async with self._lock:
+            ckpts = self._checkpoints.setdefault(checkpoint.run_id, [])
+            ckpts = [c for c in ckpts if c.step != checkpoint.step]
+            ckpts.append(copy.deepcopy(checkpoint))
+            ckpts.sort(key=lambda c: c.step)
+            self._checkpoints[checkpoint.run_id] = ckpts
+
+    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+        async with self._lock:
+            return [copy.deepcopy(c) for c in self._checkpoints.get(run_id, [])]
+
+    async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None:
+        async with self._lock:
+            ckpts = self._checkpoints.get(run_id, [])
+            return copy.deepcopy(ckpts[-1]) if ckpts else None
+
+    async def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest:
+        async with self._lock:
+            stored = copy.deepcopy(approval)
+            self._approvals[stored.approval_id] = stored
+            return copy.deepcopy(stored)
+
+    async def get_approval(self, approval_id: str) -> ApprovalRequest | None:
+        async with self._lock:
+            item = self._approvals.get(approval_id)
+            return copy.deepcopy(item) if item else None
+
+    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]:
+        async with self._lock:
+            items = list(self._approvals.values())
+            if run_id is not None:
+                items = [a for a in items if a.run_id == run_id]
+            items.sort(key=lambda a: a.created_at)
+            return [copy.deepcopy(a) for a in items]
+
+    async def decide_approval(
+        self, approval_id: str, decision: ApprovalDecision
+    ) -> ApprovalRequest:
+        async with self._lock:
+            item = self._approvals.get(approval_id)
+            if item is None:
+                raise NotFoundError(f"Approval '{approval_id}' not found")
+            if item.status != ApprovalStatus.PENDING:
+                raise ConcurrencyConflictError(
+                    f"Approval '{approval_id}' already decided with status '{item.status.value}'"
+                )
+            item.status = ApprovalStatus.APPROVED if decision.approved else ApprovalStatus.REJECTED
+            item.reviewer = decision.reviewer
+            item.review_comment = decision.comment
+            item.decided_at = utc_now()
+            return copy.deepcopy(item)
+
+    async def save_trace_span(self, span: TraceSpan) -> None:
+        async with self._lock:
+            self._spans.setdefault(span.run_id, []).append(copy.deepcopy(span))
+
+    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]:
+        async with self._lock:
+            return [copy.deepcopy(s) for s in self._spans.get(run_id, [])]

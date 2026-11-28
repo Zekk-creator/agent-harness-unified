@@ -1,0 +1,141 @@
+"""ToolRegistry and resilient ToolExecutor with validation, timeout, and retry."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import time
+from typing import Any
+
+from agent_harness.core.context import ContextManager
+from agent_harness.core.types import RiskLevel, ToolCall, ToolResult
+from agent_harness.tools.base import ToolSpec
+
+
+class ToolRegistry:
+    """Central registry for tools exposed to an AgentRuntime."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, ToolSpec] = {}
+
+    def register(self, spec: ToolSpec) -> None:
+        self._tools[spec.name] = spec
+
+    def register_many(self, specs: list[ToolSpec]) -> None:
+        for spec in specs:
+            self.register(spec)
+
+    def get(self, name: str) -> ToolSpec | None:
+        return self._tools.get(name)
+
+    def list_specs(self) -> list[ToolSpec]:
+        return list(self._tools.values())
+
+    def to_openai_tools(self) -> list[dict[str, Any]]:
+        return [spec.to_openai_tool() for spec in self._tools.values()]
+
+    def needs_approval(self, tool_name: str, *, require_for_high_risk: bool = True) -> bool:
+        spec = self._tools.get(tool_name)
+        if spec is None:
+            return False
+        if spec.requires_approval:
+            return True
+        if require_for_high_risk and spec.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}:
+            return True
+        return False
+
+
+class ToolExecutor:
+    """Executes tool calls safely with argument validation, timeouts, retries, and truncation."""
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        *,
+        context_manager: ContextManager | None = None,
+    ) -> None:
+        self._registry = registry
+        self._context_manager = context_manager or ContextManager()
+
+    def _validate_arguments(self, spec: ToolSpec, arguments: dict[str, Any]) -> str | None:
+        if not isinstance(arguments, dict):
+            return "Tool arguments must be a JSON object."
+        required = spec.parameters_schema.get("required", [])
+        missing = [key for key in required if key not in arguments]
+        if missing:
+            return f"Missing required arguments: {', '.join(missing)}"
+        return None
+
+    async def execute(self, tool_call: ToolCall) -> ToolResult:
+        start = time.perf_counter()
+        spec = self._registry.get(tool_call.name)
+        if spec is None:
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                output=f"Error: Tool '{tool_call.name}' is not registered.",
+                ok=False,
+                error="TOOL_NOT_FOUND",
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            )
+
+        validation_err = self._validate_arguments(spec, tool_call.arguments)
+        if validation_err:
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                output=f"Error: {validation_err}",
+                ok=False,
+                error="INVALID_ARGUMENTS",
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            )
+
+        last_err: str | None = None
+        attempts = 0
+        max_attempts = max(1, spec.max_retries + 1)
+
+        for attempt in range(max_attempts):
+            attempts = attempt + 1
+            try:
+                raw_result = await asyncio.wait_for(
+                    self._invoke_handler(spec, tool_call.arguments),
+                    timeout=spec.timeout_seconds,
+                )
+                output_str = (
+                    raw_result
+                    if isinstance(raw_result, str)
+                    else json.dumps(raw_result, ensure_ascii=False, default=str)
+                )
+                output_str, truncated = self._context_manager.truncate_tool_output(output_str)
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    output=output_str,
+                    ok=True,
+                    duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                    attempts=attempts,
+                    truncated=truncated,
+                )
+            except asyncio.TimeoutError:
+                last_err = f"Tool '{tool_call.name}' timed out after {spec.timeout_seconds}s"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(spec.retry_backoff_seconds * (2**attempt))
+
+        return ToolResult(
+            tool_call_id=tool_call.id,
+            tool_name=tool_call.name,
+            output=f"Error executing '{tool_call.name}': {last_err}",
+            ok=False,
+            error=last_err,
+            duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            attempts=attempts,
+        )
+
+    async def _invoke_handler(self, spec: ToolSpec, arguments: dict[str, Any]) -> Any:
+        if inspect.iscoroutinefunction(spec.handler):
+            return await spec.handler(**arguments)
+        return await asyncio.to_thread(spec.handler, **arguments)

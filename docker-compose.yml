@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent-harness-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-harness}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-harness}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_harness}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-harness} -d ${POSTGRES_DB:-agent_harness}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  harness-api:
+    build: .
+    container_name: agent-harness-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HARNESS_ENV: ${HARNESS_ENV:-production}
+      HARNESS_STORAGE_BACKEND: postgres
+      HARNESS_POSTGRES_DSN: postgresql://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-agent_harness}
+      HARNESS_PROVIDER: ${HARNESS_PROVIDER:-openai_compat}
+      HARNESS_OPENAI_BASE_URL: ${HARNESS_OPENAI_BASE_URL:-https://api.openai.com/v1}
+      HARNESS_OPENAI_API_KEY: ${HARNESS_OPENAI_API_KEY:-}
+      HARNESS_OPENAI_MODEL: ${HARNESS_OPENAI_MODEL:-gpt-4o-mini}
+    ports:
+      - "${HARNESS_PORT:-8000}:8000"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

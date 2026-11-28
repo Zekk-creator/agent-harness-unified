@@ -1,0 +1,127 @@
+"""Typed configuration loader for Agent Harness."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv_file(env_path: Path) -> None:
+    """Minimal zero-dependency .env file loader (does not overwrite existing env vars)."""
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
+
+
+@dataclass(frozen=True)
+class OpenAICompatSettings:
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = "gpt-4o-mini"
+    timeout_seconds: float = 60.0
+    max_retries: int = 3
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PostgresSettings:
+    dsn: str = "postgresql://harness:harness@localhost:5432/agent_harness"
+    min_pool_size: int = 2
+    max_pool_size: int = 10
+    command_timeout_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    max_steps: int = 12
+    max_total_tokens: int = 32000
+    run_timeout_seconds: float = 180.0
+    context_max_tokens: int = 16000
+    tool_output_max_chars: int = 4000
+    enable_pii_redaction: bool = True
+    require_approval_for_high_risk: bool = True
+
+
+@dataclass(frozen=True)
+class HarnessSettings:
+    env: str = "development"
+    log_level: str = "INFO"
+    host: str = "0.0.0.0"
+    port: int = 8000
+    provider: str = "openai_compat"
+    storage_backend: str = "postgres"
+    openai: OpenAICompatSettings = field(default_factory=OpenAICompatSettings)
+    postgres: PostgresSettings = field(default_factory=PostgresSettings)
+    runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
+
+
+def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
+    """Load HarnessSettings from environment variables (and optional .env file)."""
+    if dotenv_path is not None:
+        _load_dotenv_file(Path(dotenv_path))
+
+    return HarnessSettings(
+        env=os.getenv("HARNESS_ENV", "development"),
+        log_level=os.getenv("HARNESS_LOG_LEVEL", "INFO").upper(),
+        host=os.getenv("HARNESS_HOST", "0.0.0.0"),
+        port=_env_int("HARNESS_PORT", 8000),
+        provider=os.getenv("HARNESS_PROVIDER", "openai_compat").strip().lower(),
+        storage_backend=os.getenv("HARNESS_STORAGE_BACKEND", "postgres").strip().lower(),
+        openai=OpenAICompatSettings(
+            base_url=os.getenv("HARNESS_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
+            api_key=os.getenv("HARNESS_OPENAI_API_KEY", ""),
+            model=os.getenv("HARNESS_OPENAI_MODEL", "gpt-4o-mini"),
+            timeout_seconds=_env_float("HARNESS_OPENAI_TIMEOUT_SECONDS", 60.0),
+            max_retries=_env_int("HARNESS_OPENAI_MAX_RETRIES", 3),
+        ),
+        postgres=PostgresSettings(
+            dsn=os.getenv(
+                "HARNESS_POSTGRES_DSN",
+                "postgresql://harness:harness@localhost:5432/agent_harness",
+            ),
+            min_pool_size=_env_int("HARNESS_POSTGRES_MIN_POOL_SIZE", 2),
+            max_pool_size=_env_int("HARNESS_POSTGRES_MAX_POOL_SIZE", 10),
+            command_timeout_seconds=_env_float("HARNESS_POSTGRES_COMMAND_TIMEOUT_SECONDS", 30.0),
+        ),
+        runtime=RuntimeSettings(
+            max_steps=_env_int("HARNESS_MAX_STEPS", 12),
+            max_total_tokens=_env_int("HARNESS_MAX_TOTAL_TOKENS", 32000),
+            run_timeout_seconds=_env_float("HARNESS_RUN_TIMEOUT_SECONDS", 180.0),
+            context_max_tokens=_env_int("HARNESS_CONTEXT_MAX_TOKENS", 16000),
+            tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),
+            enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
+            require_approval_for_high_risk=_env_bool(
+                "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True
+            ),
+        ),
+    )

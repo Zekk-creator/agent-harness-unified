@@ -1,0 +1,380 @@
+"""Canonical domain models for Agent Harness.
+
+Uses stdlib dataclasses so core runtime stays lightweight, fast, and independent
+of Pydantic v1/v2 version differences.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+class Role(str, Enum):
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL = "tool"
+
+
+class RunStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class RiskLevel(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class ApprovalStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+@dataclass
+class Usage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def add(self, other: "Usage") -> None:
+        self.prompt_tokens += other.prompt_tokens
+        self.completion_tokens += other.completion_tokens
+        self.total_tokens += other.total_tokens
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "Usage":
+        if not data:
+            return cls()
+        return cls(
+            prompt_tokens=int(data.get("prompt_tokens", 0)),
+            completion_tokens=int(data.get("completion_tokens", 0)),
+            total_tokens=int(data.get("total_tokens", 0)),
+        )
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": json.dumps(self.arguments, ensure_ascii=False),
+            },
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "arguments": self.arguments}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ToolCall":
+        args = data.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except json.JSONDecodeError:
+                args = {"_raw": args}
+        return cls(id=str(data["id"]), name=str(data["name"]), arguments=args)
+
+
+@dataclass
+class ToolResult:
+    tool_call_id: str
+    tool_name: str
+    output: str
+    ok: bool = True
+    error: str | None = None
+    duration_ms: float = 0.0
+    attempts: int = 1
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "output": self.output,
+            "ok": self.ok,
+            "error": self.error,
+            "duration_ms": self.duration_ms,
+            "attempts": self.attempts,
+            "truncated": self.truncated,
+        }
+
+
+@dataclass
+class Message:
+    role: Role
+    content: str = ""
+    message_id: str = field(default_factory=lambda: new_id("msg"))
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    pinned: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=utc_now)
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "role": self.role.value,
+            "content": self.content,
+        }
+        if self.name:
+            payload["name"] = self.name
+        if self.tool_call_id:
+            payload["tool_call_id"] = self.tool_call_id
+        if self.tool_calls:
+            payload["tool_calls"] = [tc.to_openai_dict() for tc in self.tool_calls]
+        return payload
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "message_id": self.message_id,
+            "role": self.role.value,
+            "content": self.content,
+            "name": self.name,
+            "tool_call_id": self.tool_call_id,
+            "tool_calls": [tc.to_dict() for tc in self.tool_calls],
+            "pinned": self.pinned,
+            "metadata": self.metadata,
+            "created_at": self.created_at.isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Message":
+        created = data.get("created_at")
+        created_dt = (
+            datetime.fromisoformat(created)
+            if isinstance(created, str)
+            else (created if isinstance(created, datetime) else utc_now())
+        )
+        return cls(
+            message_id=str(data.get("message_id") or new_id("msg")),
+            role=Role(data["role"]),
+            content=str(data.get("content") or ""),
+            name=data.get("name"),
+            tool_call_id=data.get("tool_call_id"),
+            tool_calls=[ToolCall.from_dict(tc) for tc in data.get("tool_calls", [])],
+            pinned=bool(data.get("pinned", False)),
+            metadata=dict(data.get("metadata") or {}),
+            created_at=created_dt,
+        )
+
+
+@dataclass
+class Session:
+    session_id: str = field(default_factory=lambda: new_id("sess"))
+    tenant_id: str = "default"
+    user_id: str = "anonymous"
+    title: str = ""
+    system_prompt: str = "You are a reliable enterprise AI assistant."
+    metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "tenant_id": self.tenant_id,
+            "user_id": self.user_id,
+            "title": self.title,
+            "system_prompt": self.system_prompt,
+            "metadata": self.metadata,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class ApprovalRequest:
+    run_id: str
+    session_id: str
+    step: int
+    tool_call_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    risk_level: RiskLevel
+    reason: str = ""
+    approval_id: str = field(default_factory=lambda: new_id("appr"))
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    reviewer: str | None = None
+    review_comment: str | None = None
+    created_at: datetime = field(default_factory=utc_now)
+    decided_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "approval_id": self.approval_id,
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "step": self.step,
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "risk_level": self.risk_level.value,
+            "reason": self.reason,
+            "status": self.status.value,
+            "reviewer": self.reviewer,
+            "review_comment": self.review_comment,
+            "created_at": self.created_at.isoformat(),
+            "decided_at": self.decided_at.isoformat() if self.decided_at else None,
+        }
+
+
+@dataclass
+class ApprovalDecision:
+    approved: bool
+    reviewer: str = "operator"
+    comment: str = ""
+
+
+@dataclass
+class RunState:
+    run_id: str = field(default_factory=lambda: new_id("run"))
+    session_id: str = ""
+    status: RunStatus = RunStatus.PENDING
+    model: str = ""
+    current_step: int = 0
+    version: int = 1
+    input_text: str = ""
+    final_output: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    usage: Usage = field(default_factory=Usage)
+    pending_tool_calls: list[ToolCall] = field(default_factory=list)
+    pending_approval_id: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    started_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+    completed_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "status": self.status.value,
+            "model": self.model,
+            "current_step": self.current_step,
+            "version": self.version,
+            "input_text": self.input_text,
+            "final_output": self.final_output,
+            "error_code": self.error_code,
+            "error_message": self.error_message,
+            "usage": self.usage.to_dict(),
+            "pending_tool_calls": [tc.to_dict() for tc in self.pending_tool_calls],
+            "pending_approval_id": self.pending_approval_id,
+            "metadata": self.metadata,
+            "started_at": self.started_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+        }
+
+
+@dataclass
+class Checkpoint:
+    run_id: str
+    session_id: str
+    step: int
+    status: RunStatus
+    state: dict[str, Any]
+    checkpoint_id: str = field(default_factory=lambda: new_id("ckpt"))
+    created_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "step": self.step,
+            "status": self.status.value,
+            "state": self.state,
+            "created_at": self.created_at.isoformat(),
+        }
+
+
+@dataclass
+class TraceSpan:
+    trace_id: str
+    run_id: str
+    name: str
+    kind: str
+    span_id: str = field(default_factory=lambda: new_id("span"))
+    parent_span_id: str | None = None
+    status: str = "ok"
+    attributes: dict[str, Any] = field(default_factory=dict)
+    started_at: datetime = field(default_factory=utc_now)
+    ended_at: datetime | None = None
+    duration_ms: float | None = None
+
+    def finish(self, *, status: str = "ok", attributes: dict[str, Any] | None = None) -> None:
+        self.ended_at = utc_now()
+        self.status = status
+        if attributes:
+            self.attributes.update(attributes)
+        self.duration_ms = round((self.ended_at - self.started_at).total_seconds() * 1000.0, 3)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "span_id": self.span_id,
+            "trace_id": self.trace_id,
+            "parent_span_id": self.parent_span_id,
+            "run_id": self.run_id,
+            "name": self.name,
+            "kind": self.kind,
+            "status": self.status,
+            "attributes": self.attributes,
+            "started_at": self.started_at.isoformat(),
+            "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+            "duration_ms": self.duration_ms,
+        }
+
+
+@dataclass
+class StreamEvent:
+    event: str
+    run_id: str
+    step: int
+    data: dict[str, Any] = field(default_factory=dict)
+    timestamp: datetime = field(default_factory=utc_now)
+
+    def to_sse(self) -> str:
+        payload = {
+            "event": self.event,
+            "run_id": self.run_id,
+            "step": self.step,
+            "timestamp": self.timestamp.isoformat(),
+            "data": self.data,
+        }
+        return f"event: {self.event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"

@@ -1,0 +1,91 @@
+"""Abstract StorageBackend contract for sessions, runs, checkpoints, approvals, and traces."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+
+from agent_harness.core.types import (
+    ApprovalDecision,
+    ApprovalRequest,
+    Checkpoint,
+    Message,
+    RunState,
+    Session,
+    TraceSpan,
+)
+
+
+class StorageBackend(ABC):
+    """Persistence contract implemented by PostgresStorage and InMemoryStorage."""
+
+    async def initialize(self) -> None:
+        """Open connection pools and verify readiness."""
+
+    async def close(self) -> None:
+        """Close connection pools and release resources."""
+
+    async def healthcheck(self) -> bool:
+        """Return True if the backing store is reachable."""
+        return True
+
+    # --- Sessions ---
+    @abstractmethod
+    async def create_session(self, session: Session) -> Session: ...
+
+    @abstractmethod
+    async def get_session(self, session_id: str) -> Session | None: ...
+
+    @abstractmethod
+    async def list_sessions(
+        self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
+    ) -> list[Session]: ...
+
+    # --- Messages ---
+    @abstractmethod
+    async def append_message(
+        self, session_id: str, message: Message, *, run_id: str | None = None
+    ) -> None: ...
+
+    @abstractmethod
+    async def list_messages(self, session_id: str) -> list[Message]: ...
+
+    # --- Runs & Checkpoints ---
+    @abstractmethod
+    async def create_run(self, run: RunState) -> RunState: ...
+
+    @abstractmethod
+    async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...
+
+    @abstractmethod
+    async def get_run(self, run_id: str) -> RunState | None: ...
+
+    @abstractmethod
+    async def save_checkpoint(self, checkpoint: Checkpoint) -> None: ...
+
+    @abstractmethod
+    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]: ...
+
+    @abstractmethod
+    async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None: ...
+
+    # --- Approvals (HITL) ---
+    @abstractmethod
+    async def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest: ...
+
+    @abstractmethod
+    async def get_approval(self, approval_id: str) -> ApprovalRequest | None: ...
+
+    @abstractmethod
+    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]: ...
+
+    @abstractmethod
+    async def decide_approval(
+        self, approval_id: str, decision: ApprovalDecision
+    ) -> ApprovalRequest: ...
+
+    # --- Traces ---
+    @abstractmethod
+    async def save_trace_span(self, span: TraceSpan) -> None: ...
+
+    @abstractmethod
+    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...

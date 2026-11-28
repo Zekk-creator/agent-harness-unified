@@ -1,0 +1,581 @@
+"""Core AgentRuntime execution engine with checkpointing, HITL, budgets, and SSE streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, AsyncIterator
+
+from agent_harness.config import RuntimeSettings
+from agent_harness.core.context import ContextManager
+from agent_harness.core.errors import (
+    BudgetExceededError,
+    HarnessError,
+    NotFoundError,
+)
+from agent_harness.core.middleware import Middleware, MiddlewareContext, MiddlewarePipeline
+from agent_harness.core.tracing import Tracer
+from agent_harness.core.types import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalStatus,
+    Checkpoint,
+    Message,
+    RiskLevel,
+    Role,
+    RunState,
+    RunStatus,
+    StreamEvent,
+    ToolCall,
+    ToolResult,
+    utc_now,
+)
+from agent_harness.providers.base import ModelProvider, ModelRequest
+from agent_harness.storage.base import StorageBackend
+from agent_harness.tools.registry import ToolExecutor, ToolRegistry
+
+
+class AgentRuntime:
+    """Application-level Agent execution harness."""
+
+    def __init__(
+        self,
+        *,
+        provider: ModelProvider,
+        storage: StorageBackend,
+        tool_registry: ToolRegistry,
+        runtime_settings: RuntimeSettings | None = None,
+        middlewares: list[Middleware] | None = None,
+        context_manager: ContextManager | None = None,
+    ) -> None:
+        self.provider = provider
+        self.storage = storage
+        self.tool_registry = tool_registry
+        self.settings = runtime_settings or RuntimeSettings()
+        self.context_manager = context_manager or ContextManager(
+            max_context_tokens=self.settings.context_max_tokens,
+            tool_output_max_chars=self.settings.tool_output_max_chars,
+        )
+        self.tool_executor = ToolExecutor(
+            self.tool_registry, context_manager=self.context_manager
+        )
+        self.pipeline = MiddlewarePipeline(middlewares)
+        self.tracer = Tracer(self.storage)
+
+    async def run(
+        self,
+        *,
+        session_id: str,
+        user_input: str,
+        model: str | None = None,
+        temperature: float = 0.2,
+        metadata: dict[str, Any] | None = None,
+    ) -> RunState:
+        """Execute a full agent run synchronously (awaiting completion or HITL pause)."""
+        final_run: RunState | None = None
+        async for _ in self.stream_run(
+            session_id=session_id,
+            user_input=user_input,
+            model=model,
+            temperature=temperature,
+            metadata=metadata,
+        ):
+            pass
+        # Fetch persisted final state
+        # We find it via the last created run tracked on stream_run
+        return await self._get_last_run_or_raise(session_id, final_run)
+
+    async def _get_last_run_or_raise(self, session_id: str, run_state: RunState | None) -> RunState:
+        if run_state is not None:
+            loaded = await self.storage.get_run(run_state.run_id)
+            if loaded is not None:
+                return loaded
+        raise HarnessError(f"Failed to retrieve run state for session '{session_id}'")
+
+    async def run_and_return(
+        self,
+        *,
+        session_id: str,
+        user_input: str,
+        model: str | None = None,
+        temperature: float = 0.2,
+        metadata: dict[str, Any] | None = None,
+    ) -> RunState:
+        """Execute a run and directly return the persisted RunState."""
+        run_id_holder: list[str] = []
+        async for event in self.stream_run(
+            session_id=session_id,
+            user_input=user_input,
+            model=model,
+            temperature=temperature,
+            metadata=metadata,
+        ):
+            if not run_id_holder:
+                run_id_holder.append(event.run_id)
+        if not run_id_holder:
+            raise HarnessError("Run produced no events")
+        loaded = await self.storage.get_run(run_id_holder[0])
+        if loaded is None:
+            raise NotFoundError(f"Run '{run_id_holder[0]}' not found")
+        return loaded
+
+    async def stream_run(
+        self,
+        *,
+        session_id: str,
+        user_input: str,
+        model: str | None = None,
+        temperature: float = 0.2,
+        metadata: dict[str, Any] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Start a new run on an existing session and stream lifecycle/token events."""
+        session = await self.storage.get_session(session_id)
+        if session is None:
+            raise NotFoundError(f"Session '{session_id}' not found")
+
+        run_state = RunState(
+            session_id=session_id,
+            status=RunStatus.RUNNING,
+            model=model or self.provider.default_model,
+            input_text=user_input,
+            metadata=dict(metadata or {}),
+        )
+        run_state = await self.storage.create_run(run_state)
+
+        user_msg = Message(role=Role.USER, content=user_input)
+        await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
+
+        yield StreamEvent(
+            event="run.started",
+            run_id=run_state.run_id,
+            step=0,
+            data={"session_id": session_id, "model": run_state.model},
+        )
+
+        async for event in self._execute_loop(
+            run_state=run_state,
+            system_prompt=session.system_prompt,
+            temperature=temperature,
+            approved_tool_call_ids=set(),
+        ):
+            yield event
+
+    async def resume_run(
+        self,
+        *,
+        run_id: str,
+        approval_id: str | None = None,
+        decision: ApprovalDecision | None = None,
+        temperature: float = 0.2,
+    ) -> RunState:
+        """Resume a paused run (e.g., after HITL approval decision) and return final RunState."""
+        async for _ in self.stream_resume_run(
+            run_id=run_id,
+            approval_id=approval_id,
+            decision=decision,
+            temperature=temperature,
+        ):
+            pass
+        loaded = await self.storage.get_run(run_id)
+        if loaded is None:
+            raise NotFoundError(f"Run '{run_id}' not found")
+        return loaded
+
+    async def stream_resume_run(
+        self,
+        *,
+        run_id: str,
+        approval_id: str | None = None,
+        decision: ApprovalDecision | None = None,
+        temperature: float = 0.2,
+    ) -> AsyncIterator[StreamEvent]:
+        """Resume a WAITING_APPROVAL run from its persisted checkpoint."""
+        run_state = await self.storage.get_run(run_id)
+        if run_state is None:
+            raise NotFoundError(f"Run '{run_id}' not found")
+        session = await self.storage.get_session(run_state.session_id)
+        if session is None:
+            raise NotFoundError(f"Session '{run_state.session_id}' not found")
+
+        if run_state.status != RunStatus.WAITING_APPROVAL:
+            raise HarnessError(
+                f"Run '{run_id}' is in status '{run_state.status.value}' and cannot be resumed",
+                code="INVALID_RUN_STATE",
+            )
+
+        target_approval_id = approval_id or run_state.pending_approval_id
+        if not target_approval_id:
+            raise HarnessError(f"Run '{run_id}' has no pending approval_id", code="INVALID_RUN_STATE")
+
+        approval = await self.storage.get_approval(target_approval_id)
+        if approval is None:
+            raise NotFoundError(f"Approval '{target_approval_id}' not found")
+
+        if approval.status == ApprovalStatus.PENDING:
+            if decision is None:
+                raise HarnessError(
+                    f"Approval '{target_approval_id}' is still pending and no decision was supplied",
+                    code="APPROVAL_PENDING",
+                )
+            approval = await self.storage.decide_approval(target_approval_id, decision)
+
+        approved_ids: set[str] = set()
+        pending_calls = list(run_state.pending_tool_calls)
+
+        if approval.status == ApprovalStatus.APPROVED:
+            approved_ids.add(approval.tool_call_id)
+        elif approval.status == ApprovalStatus.REJECTED:
+            # Inject a tool rejection message for the blocked call and drop it from pending queue
+            rejection_msg = Message(
+                role=Role.TOOL,
+                name=approval.tool_name,
+                tool_call_id=approval.tool_call_id,
+                content=(
+                    f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
+                    f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
+                ),
+                metadata={"approval_id": approval.approval_id, "approved": False},
+            )
+            await self.storage.append_message(run_state.session_id, rejection_msg, run_id=run_state.run_id)
+            pending_calls = [tc for tc in pending_calls if tc.id != approval.tool_call_id]
+
+        run_state.status = RunStatus.RUNNING
+        run_state.pending_tool_calls = pending_calls
+        run_state.pending_approval_id = None
+        run_state = await self.storage.update_run(run_state, expected_version=run_state.version)
+
+        yield StreamEvent(
+            event="run.resumed",
+            run_id=run_state.run_id,
+            step=run_state.current_step,
+            data={
+                "approval_id": approval.approval_id,
+                "approval_status": approval.status.value,
+            },
+        )
+
+        async for event in self._execute_loop(
+            run_state=run_state,
+            system_prompt=session.system_prompt,
+            temperature=temperature,
+            approved_tool_call_ids=approved_ids,
+        ):
+            yield event
+
+    async def _execute_loop(
+        self,
+        *,
+        run_state: RunState,
+        system_prompt: str,
+        temperature: float,
+        approved_tool_call_ids: set[str],
+    ) -> AsyncIterator[StreamEvent]:
+        trace_id = run_state.metadata.setdefault("trace_id", self.tracer.new_trace_id())
+        loop_start = time.monotonic()
+
+        try:
+            async with self.tracer.span(
+                trace_id=trace_id,
+                run_id=run_state.run_id,
+                name="agent.run",
+                kind="run",
+                attributes={"session_id": run_state.session_id, "model": run_state.model},
+            ) as run_span:
+                # 1. If resuming with remaining pending tool calls, execute them first
+                if run_state.pending_tool_calls:
+                    paused, events = await self._execute_tool_batch(
+                        run_state=run_state,
+                        tool_calls=list(run_state.pending_tool_calls),
+                        trace_id=trace_id,
+                        parent_span_id=run_span.span_id,
+                        approved_tool_call_ids=approved_tool_call_ids,
+                    )
+                    for ev in events:
+                        yield ev
+                    if paused:
+                        return
+
+                # 2. Main ReAct / Tool-Use Loop
+                while True:
+                    self._check_budgets(run_state, loop_start)
+                    run_state.current_step += 1
+                    step = run_state.current_step
+                    mw_ctx = MiddlewareContext(run_state=run_state, step=step)
+
+                    history = await self.storage.list_messages(run_state.session_id)
+                    snapshot = self.context_manager.build_context(
+                        system_prompt=system_prompt,
+                        history=history,
+                    )
+                    prompt_messages = await self.pipeline.run_before_model(mw_ctx, snapshot.messages)
+
+                    request = ModelRequest(
+                        messages=prompt_messages,
+                        tools=self.tool_registry.to_openai_tools(),
+                        model=run_state.model,
+                        temperature=temperature,
+                    )
+
+                    yield StreamEvent(
+                        event="step.started",
+                        run_id=run_state.run_id,
+                        step=step,
+                        data={
+                            "estimated_context_tokens": snapshot.estimated_tokens,
+                            "compacted_messages": snapshot.compacted_count,
+                        },
+                    )
+
+                    content_parts: list[str] = []
+                    tool_calls: list[ToolCall] = []
+                    finish_reason = "stop"
+
+                    async with self.tracer.span(
+                        trace_id=trace_id,
+                        run_id=run_state.run_id,
+                        parent_span_id=run_span.span_id,
+                        name=f"llm.step.{step}",
+                        kind="llm",
+                        attributes={"step": step, "model": run_state.model},
+                    ) as llm_span:
+                        async for chunk in self.provider.stream(request):
+                            if chunk.model:
+                                run_state.model = chunk.model
+                            if chunk.delta_content:
+                                content_parts.append(chunk.delta_content)
+                                yield StreamEvent(
+                                    event="token.delta",
+                                    run_id=run_state.run_id,
+                                    step=step,
+                                    data={"delta": chunk.delta_content},
+                                )
+                            if chunk.tool_calls:
+                                tool_calls.extend(chunk.tool_calls)
+                            if chunk.usage:
+                                run_state.usage.add(chunk.usage)
+                            if chunk.finish_reason:
+                                finish_reason = chunk.finish_reason
+
+                        llm_span.attributes.update(
+                            {
+                                "finish_reason": finish_reason,
+                                "tool_calls_count": len(tool_calls),
+                                "total_tokens": run_state.usage.total_tokens,
+                            }
+                        )
+
+                    assistant_msg = Message(
+                        role=Role.ASSISTANT,
+                        content="".join(content_parts),
+                        tool_calls=tool_calls,
+                        metadata={"step": step, "finish_reason": finish_reason},
+                    )
+                    assistant_msg = await self.pipeline.run_after_model(mw_ctx, assistant_msg)
+                    await self.storage.append_message(
+                        run_state.session_id, assistant_msg, run_id=run_state.run_id
+                    )
+
+                    # Save step checkpoint after model decision
+                    await self._save_checkpoint(run_state)
+
+                    if not assistant_msg.tool_calls:
+                        run_state.status = RunStatus.COMPLETED
+                        run_state.final_output = assistant_msg.content
+                        run_state.completed_at = utc_now()
+                        run_state = await self.storage.update_run(
+                            run_state, expected_version=run_state.version
+                        )
+                        await self._save_checkpoint(run_state)
+                        yield StreamEvent(
+                            event="run.completed",
+                            run_id=run_state.run_id,
+                            step=step,
+                            data={
+                                "output": run_state.final_output,
+                                "usage": run_state.usage.to_dict(),
+                            },
+                        )
+                        return
+
+                    # Execute tool calls (may pause for HITL approval)
+                    paused, events = await self._execute_tool_batch(
+                        run_state=run_state,
+                        tool_calls=list(assistant_msg.tool_calls),
+                        trace_id=trace_id,
+                        parent_span_id=run_span.span_id,
+                        approved_tool_call_ids=approved_tool_call_ids,
+                    )
+                    for ev in events:
+                        yield ev
+                    if paused:
+                        return
+
+                    run_state = await self.storage.update_run(
+                        run_state, expected_version=run_state.version
+                    )
+                    await self._save_checkpoint(run_state)
+
+        except HarnessError as exc:
+            run_state.status = RunStatus.FAILED
+            run_state.error_code = exc.code
+            run_state.error_message = exc.message
+            run_state.completed_at = utc_now()
+            run_state = await self.storage.update_run(run_state)
+            await self._save_checkpoint(run_state)
+            yield StreamEvent(
+                event="run.failed",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={"error_code": exc.code, "error_message": exc.message},
+            )
+        except Exception as exc:
+            run_state.status = RunStatus.FAILED
+            run_state.error_code = "INTERNAL_ERROR"
+            run_state.error_message = f"{type(exc).__name__}: {exc}"
+            run_state.completed_at = utc_now()
+            run_state = await self.storage.update_run(run_state)
+            await self._save_checkpoint(run_state)
+            yield StreamEvent(
+                event="run.failed",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={"error_code": "INTERNAL_ERROR", "error_message": run_state.error_message},
+            )
+
+    async def _execute_tool_batch(
+        self,
+        *,
+        run_state: RunState,
+        tool_calls: list[ToolCall],
+        trace_id: str,
+        parent_span_id: str,
+        approved_tool_call_ids: set[str],
+    ) -> tuple[bool, list[StreamEvent]]:
+        """Execute a batch of tool calls; pause cleanly if any call requires HITL approval."""
+        events: list[StreamEvent] = []
+        step = run_state.current_step
+        mw_ctx = MiddlewareContext(run_state=run_state, step=step)
+
+        for idx, raw_call in enumerate(tool_calls):
+            tool_call = await self.pipeline.run_before_tool(mw_ctx, raw_call)
+
+            needs_hitl = (
+                tool_call.id not in approved_tool_call_ids
+                and self.tool_registry.needs_approval(
+                    tool_call.name,
+                    require_for_high_risk=self.settings.require_approval_for_high_risk,
+                )
+            )
+            if needs_hitl:
+                spec = self.tool_registry.get(tool_call.name)
+                risk = spec.risk_level if spec else RiskLevel.HIGH
+                approval = ApprovalRequest(
+                    run_id=run_state.run_id,
+                    session_id=run_state.session_id,
+                    step=step,
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    arguments=tool_call.arguments,
+                    risk_level=risk,
+                    reason=f"Tool '{tool_call.name}' ({risk.value} risk) requires operator approval.",
+                )
+                await self.storage.create_approval(approval)
+
+                run_state.status = RunStatus.WAITING_APPROVAL
+                run_state.pending_tool_calls = tool_calls[idx:]
+                run_state.pending_approval_id = approval.approval_id
+                await self.storage.update_run(run_state, expected_version=run_state.version)
+                await self._save_checkpoint(run_state)
+
+                events.append(
+                    StreamEvent(
+                        event="approval.required",
+                        run_id=run_state.run_id,
+                        step=step,
+                        data=approval.to_dict(),
+                    )
+                )
+                return True, events
+
+            events.append(
+                StreamEvent(
+                    event="tool.started",
+                    run_id=run_state.run_id,
+                    step=step,
+                    data={"tool_call_id": tool_call.id, "tool_name": tool_call.name},
+                )
+            )
+
+            async with self.tracer.span(
+                trace_id=trace_id,
+                run_id=run_state.run_id,
+                parent_span_id=parent_span_id,
+                name=f"tool.{tool_call.name}",
+                kind="tool",
+                attributes={"step": step, "tool_call_id": tool_call.id},
+            ) as tool_span:
+                result: ToolResult = await self.tool_executor.execute(tool_call)
+                result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
+                tool_span.attributes.update(
+                    {
+                        "ok": result.ok,
+                        "attempts": result.attempts,
+                        "truncated": result.truncated,
+                    }
+                )
+                if not result.ok:
+                    tool_span.status = "error"
+
+            tool_msg = Message(
+                role=Role.TOOL,
+                name=tool_call.name,
+                tool_call_id=tool_call.id,
+                content=result.output,
+                metadata={"ok": result.ok, "attempts": result.attempts},
+            )
+            await self.storage.append_message(
+                run_state.session_id, tool_msg, run_id=run_state.run_id
+            )
+            events.append(
+                StreamEvent(
+                    event="tool.completed",
+                    run_id=run_state.run_id,
+                    step=step,
+                    data=result.to_dict(),
+                )
+            )
+
+        run_state.pending_tool_calls = []
+        run_state.pending_approval_id = None
+        return False, events
+
+    def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
+        if run_state.current_step >= self.settings.max_steps:
+            raise BudgetExceededError(
+                f"Exceeded max_steps budget ({self.settings.max_steps})",
+                details={"max_steps": self.settings.max_steps},
+            )
+        if run_state.usage.total_tokens > self.settings.max_total_tokens:
+            raise BudgetExceededError(
+                f"Exceeded max_total_tokens budget ({self.settings.max_total_tokens})",
+                details={
+                    "max_total_tokens": self.settings.max_total_tokens,
+                    "used_tokens": run_state.usage.total_tokens,
+                },
+            )
+        elapsed = time.monotonic() - loop_start
+        if elapsed > self.settings.run_timeout_seconds:
+            raise BudgetExceededError(
+                f"Exceeded run_timeout_seconds budget ({self.settings.run_timeout_seconds}s)",
+                details={"elapsed_seconds": round(elapsed, 2)},
+            )
+
+    async def _save_checkpoint(self, run_state: RunState) -> None:
+        ckpt = Checkpoint(
+            run_id=run_state.run_id,
+            session_id=run_state.session_id,
+            step=run_state.current_step,
+            status=run_state.status,
+            state=run_state.to_dict(),
+        )
+        await self.storage.save_checkpoint(ckpt)

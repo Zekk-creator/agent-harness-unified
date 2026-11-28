@@ -1,0 +1,215 @@
+"""Composable middleware pipeline and built-in enterprise guardrails."""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent_harness.core.errors import GuardrailViolationError
+from agent_harness.core.types import Message, RunState, ToolCall, ToolResult
+
+logger = logging.getLogger("agent_harness.middleware")
+
+
+@dataclass
+class MiddlewareContext:
+    run_state: RunState
+    step: int
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class Middleware:
+    """Base lifecycle middleware hook interface."""
+
+    name: str = "middleware"
+
+    async def before_model(
+        self, ctx: MiddlewareContext, messages: list[Message]
+    ) -> list[Message]:
+        return messages
+
+    async def after_model(self, ctx: MiddlewareContext, message: Message) -> Message:
+        return message
+
+    async def before_tool(self, ctx: MiddlewareContext, tool_call: ToolCall) -> ToolCall:
+        return tool_call
+
+    async def after_tool(
+        self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
+    ) -> ToolResult:
+        return result
+
+
+class PIIRedactionMiddleware(Middleware):
+    """Redacts sensitive credentials and PII before sending to model or persisting tool outputs."""
+
+    name = "pii_redaction"
+
+    DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+        ("api_key", re.compile(r"\b(sk-[A-Za-z0-9_-]{16,})\b"), "[REDACTED_API_KEY]"),
+        ("bearer_token", re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._\-]{20,})"), "Bearer [REDACTED_TOKEN]"),
+        ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+        ("cn_mobile", re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)"), "[REDACTED_PHONE]"),
+        ("cn_id_card", re.compile(r"(?<!\d)([1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)"), "[REDACTED_ID_CARD]"),
+    ]
+
+    def __init__(self, extra_patterns: list[tuple[str, re.Pattern[str], str]] | None = None) -> None:
+        self._patterns = list(self.DEFAULT_PATTERNS)
+        if extra_patterns:
+            self._patterns.extend(extra_patterns)
+
+    def redact_text(self, text: str) -> str:
+        redacted = text
+        for _, pattern, replacement in self._patterns:
+            redacted = pattern.sub(replacement, redacted)
+        return redacted
+
+    async def before_model(
+        self, ctx: MiddlewareContext, messages: list[Message]
+    ) -> list[Message]:
+        sanitized: list[Message] = []
+        for msg in messages:
+            new_content = self.redact_text(msg.content)
+            if new_content != msg.content:
+                sanitized.append(
+                    Message(
+                        message_id=msg.message_id,
+                        role=msg.role,
+                        content=new_content,
+                        name=msg.name,
+                        tool_call_id=msg.tool_call_id,
+                        tool_calls=msg.tool_calls,
+                        pinned=msg.pinned,
+                        metadata={**msg.metadata, "pii_redacted": True},
+                        created_at=msg.created_at,
+                    )
+                )
+            else:
+                sanitized.append(msg)
+        return sanitized
+
+    async def after_tool(
+        self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
+    ) -> ToolResult:
+        result.output = self.redact_text(result.output)
+        return result
+
+
+class PolicyGuardrailMiddleware(Middleware):
+    """Blocks disallowed prompt patterns or forbidden tool invocations."""
+
+    name = "policy_guardrail"
+
+    DEFAULT_BLOCKED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+        ("rm_rf_root", re.compile(r"(?i)\brm\s+-rf\s+/(\s|$)")),
+        ("drop_database", re.compile(r"(?i)\bDROP\s+DATABASE\b")),
+    ]
+
+    def __init__(
+        self,
+        *,
+        blocked_tools: set[str] | None = None,
+        blocked_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    ) -> None:
+        self.blocked_tools = blocked_tools or set()
+        self.blocked_patterns = (
+            list(blocked_patterns) if blocked_patterns is not None else list(self.DEFAULT_BLOCKED_PATTERNS)
+        )
+
+    async def before_model(
+        self, ctx: MiddlewareContext, messages: list[Message]
+    ) -> list[Message]:
+        for msg in messages:
+            if msg.role.value == "user":
+                for rule_name, pattern in self.blocked_patterns:
+                    if pattern.search(msg.content):
+                        raise GuardrailViolationError(
+                            f"Input blocked by policy rule '{rule_name}'",
+                            details={"rule": rule_name, "step": ctx.step},
+                        )
+        return messages
+
+    async def before_tool(self, ctx: MiddlewareContext, tool_call: ToolCall) -> ToolCall:
+        if tool_call.name in self.blocked_tools:
+            raise GuardrailViolationError(
+                f"Tool '{tool_call.name}' is blocked by policy",
+                details={"tool_name": tool_call.name, "step": ctx.step},
+            )
+        serialized_args = str(tool_call.arguments)
+        for rule_name, pattern in self.blocked_patterns:
+            if pattern.search(serialized_args):
+                raise GuardrailViolationError(
+                    f"Tool '{tool_call.name}' arguments blocked by policy rule '{rule_name}'",
+                    details={"tool_name": tool_call.name, "rule": rule_name, "step": ctx.step},
+                )
+        return tool_call
+
+
+class AuditLogMiddleware(Middleware):
+    """Emits structured audit logs for every model turn and tool execution."""
+
+    name = "audit_log"
+
+    async def after_model(self, ctx: MiddlewareContext, message: Message) -> Message:
+        logger.info(
+            "model_turn run_id=%s step=%s tool_calls=%d content_len=%d",
+            ctx.run_state.run_id,
+            ctx.step,
+            len(message.tool_calls),
+            len(message.content),
+        )
+        return message
+
+    async def after_tool(
+        self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
+    ) -> ToolResult:
+        logger.info(
+            "tool_exec run_id=%s step=%s tool=%s ok=%s attempts=%d duration_ms=%.2f",
+            ctx.run_state.run_id,
+            ctx.step,
+            tool_call.name,
+            result.ok,
+            result.attempts,
+            result.duration_ms,
+        )
+        return result
+
+
+class MiddlewarePipeline:
+    """Executes registered middlewares in deterministic order."""
+
+    def __init__(self, middlewares: list[Middleware] | None = None) -> None:
+        self._middlewares = list(middlewares or [])
+
+    def add(self, middleware: Middleware) -> None:
+        self._middlewares.append(middleware)
+
+    async def run_before_model(
+        self, ctx: MiddlewareContext, messages: list[Message]
+    ) -> list[Message]:
+        current = messages
+        for mw in self._middlewares:
+            current = await mw.before_model(ctx, current)
+        return current
+
+    async def run_after_model(self, ctx: MiddlewareContext, message: Message) -> Message:
+        current = message
+        for mw in self._middlewares:
+            current = await mw.after_model(ctx, current)
+        return current
+
+    async def run_before_tool(self, ctx: MiddlewareContext, tool_call: ToolCall) -> ToolCall:
+        current = tool_call
+        for mw in self._middlewares:
+            current = await mw.before_tool(ctx, current)
+        return current
+
+    async def run_after_tool(
+        self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
+    ) -> ToolResult:
+        current = result
+        for mw in self._middlewares:
+            current = await mw.after_tool(ctx, tool_call, current)
+        return current

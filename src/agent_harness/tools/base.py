@@ -65,6 +65,7 @@ class ToolSpec:
     parameters_schema: dict[str, Any] = field(default_factory=dict)
     risk_level: RiskLevel = RiskLevel.LOW
     requires_approval: bool = False
+    idempotent: bool = False
     timeout_seconds: float = 30.0
     max_retries: int = 1
     retry_backoff_seconds: float = 0.25
@@ -85,6 +86,7 @@ class ToolSpec:
             "description": self.description,
             "risk_level": self.risk_level.value,
             "requires_approval": self.requires_approval,
+            "idempotent": self.idempotent,
             "timeout_seconds": self.timeout_seconds,
             "max_retries": self.max_retries,
             "parameters": self.parameters_schema,
@@ -97,6 +99,7 @@ def tool(
     description: str | None = None,
     risk_level: RiskLevel = RiskLevel.LOW,
     requires_approval: bool = False,
+    idempotent: bool = False,
     timeout_seconds: float = 30.0,
     max_retries: int = 1,
     parameters_schema: dict[str, Any] | None = None,
@@ -114,6 +117,7 @@ def tool(
             parameters_schema=schema,
             risk_level=risk_level,
             requires_approval=requires_approval,
+            idempotent=idempotent,
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
         )

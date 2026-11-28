@@ -29,11 +29,13 @@ class ProviderError(HarnessError):
         *,
         status_code: int | None = None,
         retryable: bool = False,
+        retry_after: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, details=details)
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class ToolExecutionError(HarnessError):

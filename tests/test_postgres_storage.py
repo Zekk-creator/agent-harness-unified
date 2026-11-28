@@ -10,6 +10,8 @@ from typing import Any
 from agent_harness.core.errors import ConcurrencyConflictError
 from agent_harness.core.types import (
     Checkpoint,
+    Message,
+    Role,
     RunState,
     RunStatus,
     Session,
@@ -67,8 +69,10 @@ class _FakePool:
 
 class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
     def test_migration_sql_defines_all_core_tables(self) -> None:
-        sql_path = Path(__file__).resolve().parents[1] / "migrations" / "001_init.sql"
-        sql = sql_path.read_text(encoding="utf-8")
+        migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
+        sql = "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(migrations_dir.glob("*.sql"))
+        )
         for table in [
             "harness_sessions",
             "harness_runs",
@@ -78,6 +82,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
             "harness_trace_spans",
         ]:
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
+        self.assertIn("idx_harness_messages_session_seq_unique", sql)
 
     async def test_postgres_storage_session_run_optimistic_lock_and_checkpoint(self) -> None:
         conn = _FakeConn()
@@ -89,6 +94,16 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
         sess = Session(session_id="sess_pg_1", tenant_id="acme", user_id="u1", title="PG Test")
         await storage.create_session(sess)
         self.assertIn("INSERT INTO harness_sessions", conn.executed[-1][0])
+
+        await storage.append_message(
+            sess.session_id,
+            Message(role=Role.USER, content="hello"),
+            run_id="run_pg_1",
+        )
+        self.assertTrue(
+            any("pg_advisory_xact_lock" in sql for sql, _ in conn.executed),
+            "append_message 必须先用会话级 advisory lock 串行化 seq 分配",
+        )
 
         # Test optimistic lock success
         run = RunState(run_id="run_pg_1", session_id="sess_pg_1", status=RunStatus.RUNNING, version=1)
@@ -117,7 +132,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
         # Test migration execution
         migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
         applied = await storage.apply_migrations(migrations_dir)
-        self.assertEqual(applied, ["001_init.sql"])
+        self.assertEqual(applied, ["001_init.sql", "002_message_seq_unique.sql"])
 
 
 if __name__ == "__main__":

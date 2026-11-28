@@ -91,9 +91,16 @@ class ToolExecutor:
                 duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
 
+        # 只有显式声明幂等、且不是高危/审批类工具，才允许自动重试。
+        # 高危写操作一旦超时或抛异常，重试可能造成重复执行（退款两次、重复改配置）。
+        retry_allowed = (
+            spec.idempotent
+            and not spec.requires_approval
+            and spec.risk_level in {RiskLevel.LOW, RiskLevel.MEDIUM}
+        )
         last_err: str | None = None
         attempts = 0
-        max_attempts = max(1, spec.max_retries + 1)
+        max_attempts = max(1, spec.max_retries + 1) if retry_allowed else 1
 
         for attempt in range(max_attempts):
             attempts = attempt + 1

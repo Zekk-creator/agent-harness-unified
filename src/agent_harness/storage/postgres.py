@@ -170,6 +170,11 @@ class PostgresStorage(StorageBackend):
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # 同一会话的并发 append 串行化，避免 MAX(seq_no)+1 竞争
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    session_id,
+                )
                 next_seq = await conn.fetchval(
                     "SELECT COALESCE(MAX(seq_no), 0) + 1 FROM harness_messages WHERE session_id = $1",
                     session_id,

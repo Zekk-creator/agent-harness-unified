@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import Any, AsyncIterator
 
@@ -72,25 +71,13 @@ class AgentRuntime:
         metadata: dict[str, Any] | None = None,
     ) -> RunState:
         """Execute a full agent run synchronously (awaiting completion or HITL pause)."""
-        final_run: RunState | None = None
-        async for _ in self.stream_run(
+        return await self.run_and_return(
             session_id=session_id,
             user_input=user_input,
             model=model,
             temperature=temperature,
             metadata=metadata,
-        ):
-            pass
-        # Fetch persisted final state
-        # We find it via the last created run tracked on stream_run
-        return await self._get_last_run_or_raise(session_id, final_run)
-
-    async def _get_last_run_or_raise(self, session_id: str, run_state: RunState | None) -> RunState:
-        if run_state is not None:
-            loaded = await self.storage.get_run(run_state.run_id)
-            if loaded is not None:
-                return loaded
-        raise HarnessError(f"Failed to retrieve run state for session '{session_id}'")
+        )
 
     async def run_and_return(
         self,
@@ -225,24 +212,31 @@ class AgentRuntime:
         if approval.status == ApprovalStatus.APPROVED:
             approved_ids.add(approval.tool_call_id)
         elif approval.status == ApprovalStatus.REJECTED:
-            # Inject a tool rejection message for the blocked call and drop it from pending queue
-            rejection_msg = Message(
-                role=Role.TOOL,
-                name=approval.tool_name,
-                tool_call_id=approval.tool_call_id,
-                content=(
-                    f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
-                    f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
-                ),
-                metadata={"approval_id": approval.approval_id, "approved": False},
+            # 注入驳回消息并把该调用移出待执行队列；重试时按 tool_call_id 去重
+            existing_messages = await self.storage.list_messages(run_state.session_id)
+            already_notified = any(
+                msg.role == Role.TOOL and msg.tool_call_id == approval.tool_call_id
+                for msg in existing_messages
             )
-            await self.storage.append_message(run_state.session_id, rejection_msg, run_id=run_state.run_id)
+            if not already_notified:
+                rejection_msg = Message(
+                    role=Role.TOOL,
+                    name=approval.tool_name,
+                    tool_call_id=approval.tool_call_id,
+                    content=(
+                        f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
+                        f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
+                    ),
+                    metadata={"approval_id": approval.approval_id, "approved": False},
+                )
+                await self.storage.append_message(
+                    run_state.session_id, rejection_msg, run_id=run_state.run_id
+                )
             pending_calls = [tc for tc in pending_calls if tc.id != approval.tool_call_id]
 
-        run_state.status = RunStatus.RUNNING
         run_state.pending_tool_calls = pending_calls
-        run_state.pending_approval_id = None
-        run_state = await self.storage.update_run(run_state, expected_version=run_state.version)
+        # 关键：不在这里把 run 切成 RUNNING。
+        # 等 pending 批次真正执行完再切，避免"状态已 RUNNING、工具未执行"时崩溃后永远无法恢复。
 
         yield StreamEvent(
             event="run.resumed",
@@ -294,6 +288,21 @@ class AgentRuntime:
                         yield ev
                     if paused:
                         return
+                    # pending 批次已执行完，这里才是安全的状态切换点
+                    run_state.status = RunStatus.RUNNING
+                    run_state.pending_approval_id = None
+                    run_state = await self.storage.update_run(
+                        run_state, expected_version=run_state.version
+                    )
+                    await self._save_checkpoint(run_state)
+                elif run_state.status != RunStatus.RUNNING:
+                    # 例如驳回后没有剩余待执行调用：切回 RUNNING 再进入主循环
+                    run_state.status = RunStatus.RUNNING
+                    run_state.pending_approval_id = None
+                    run_state = await self.storage.update_run(
+                        run_state, expected_version=run_state.version
+                    )
+                    await self._save_checkpoint(run_state)
 
                 # 2. Main ReAct / Tool-Use Loop
                 while True:
@@ -456,8 +465,35 @@ class AgentRuntime:
         step = run_state.current_step
         mw_ctx = MiddlewareContext(run_state=run_state, step=step)
 
+        # 崩溃恢复去重：已经有 tool 响应的调用不再重复执行
+        existing_messages = await self.storage.list_messages(run_state.session_id)
+        completed_tool_messages = {
+            msg.tool_call_id: msg
+            for msg in existing_messages
+            if msg.role == Role.TOOL and msg.tool_call_id
+        }
+        completed_tool_call_ids = set(completed_tool_messages)
+
         for idx, raw_call in enumerate(tool_calls):
             tool_call = await self.pipeline.run_before_tool(mw_ctx, raw_call)
+
+            if tool_call.id in completed_tool_call_ids:
+                existing_msg = completed_tool_messages[tool_call.id]
+                events.append(
+                    StreamEvent(
+                        event="tool.completed",
+                        run_id=run_state.run_id,
+                        step=step,
+                        data={
+                            "tool_call_id": tool_call.id,
+                            "tool_name": tool_call.name,
+                            "output": existing_msg.content,
+                            "ok": True,
+                            "replayed": True,
+                        },
+                    )
+                )
+                continue
 
             needs_hitl = (
                 tool_call.id not in approved_tool_call_ids
@@ -536,6 +572,8 @@ class AgentRuntime:
             await self.storage.append_message(
                 run_state.session_id, tool_msg, run_id=run_state.run_id
             )
+            completed_tool_call_ids.add(tool_call.id)
+            completed_tool_messages[tool_call.id] = tool_msg
             events.append(
                 StreamEvent(
                     event="tool.completed",

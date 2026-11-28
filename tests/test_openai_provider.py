@@ -7,6 +7,7 @@ import unittest
 
 import httpx
 
+from agent_harness.core.errors import ProviderError
 from agent_harness.core.types import Message, Role
 from agent_harness.providers.base import ModelRequest
 from agent_harness.providers.openai_compat import OpenAICompatProvider
@@ -119,6 +120,76 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(total_tokens, 15)
         finally:
             await client.aclose()
+
+
+    async def test_stream_retries_on_429_before_first_token(self) -> None:
+        call_count = {"n": 0}
+        sse_body = "\n".join(
+            [
+                'data: {"model":"qwen-plus","choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}',
+                "data: [DONE]",
+                "",
+            ]
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": "0.01"},
+                    json={"error": "rate_limit"},
+                )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=sse_body.encode("utf-8"),
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        provider = OpenAICompatProvider(
+            base_url="https://api.example.com/v1",
+            default_model="qwen-plus",
+            max_retries=2,
+            http_client=client,
+        )
+        try:
+            chunks = [
+                chunk
+                async for chunk in provider.stream(
+                    ModelRequest(messages=[Message(role=Role.USER, content="hi")])
+                )
+            ]
+        finally:
+            await client.aclose()
+
+        self.assertEqual(call_count["n"], 2)
+        self.assertEqual("".join(c.delta_content for c in chunks if c.delta_content), "Hi")
+
+    async def test_stream_does_not_retry_non_retryable_4xx(self) -> None:
+        call_count = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            call_count["n"] += 1
+            return httpx.Response(400, json={"error": "bad request"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        provider = OpenAICompatProvider(
+            base_url="https://api.example.com/v1",
+            default_model="qwen-plus",
+            max_retries=3,
+            http_client=client,
+        )
+        try:
+            with self.assertRaises(ProviderError):
+                async for _ in provider.stream(
+                    ModelRequest(messages=[Message(role=Role.USER, content="hi")])
+                ):
+                    pass
+        finally:
+            await client.aclose()
+
+        self.assertEqual(call_count["n"], 1)
 
 
 if __name__ == "__main__":

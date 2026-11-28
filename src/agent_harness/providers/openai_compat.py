@@ -164,6 +164,36 @@ class OpenAICompatProvider(ModelProvider):
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        """Stream chat completions, retrying only while nothing has been emitted yet.
+
+        一旦已经向调用方 yield 过 token，重试会造成重复输出，因此只对
+        连接建立、HTTP 429/5xx、首个 delta 之前的失败做重试。
+        """
+        last_error: ProviderError | None = None
+        for attempt in range(self.max_retries + 1):
+            emitted = False
+            try:
+                async for chunk in self._stream_once(request):
+                    emitted = True
+                    yield chunk
+                return
+            except ProviderError as exc:
+                last_error = exc
+                if emitted or not exc.retryable or attempt >= self.max_retries:
+                    raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = ProviderError(f"Streaming request failed: {exc}", retryable=True)
+                if emitted or attempt >= self.max_retries:
+                    raise last_error from exc
+
+            await asyncio.sleep(
+                self._backoff_seconds(attempt, last_error.retry_after if last_error else None)
+            )
+
+        raise last_error or ProviderError("Streaming request failed", retryable=True)
+
+    async def _stream_once(self, request: ModelRequest) -> AsyncIterator[ModelChunk]:
+        """Perform a single streaming attempt without retries."""
         url = f"{self.base_url}/chat/completions"
         payload = self._build_payload(request, stream=True)
         model_name = payload["model"]
@@ -180,6 +210,7 @@ class OpenAICompatProvider(ModelProvider):
                     f"Provider stream returned HTTP {resp.status_code}: {body[:400]}",
                     status_code=resp.status_code,
                     retryable=resp.status_code in RETRYABLE_STATUS_CODES,
+                    retry_after=resp.headers.get("Retry-After"),
                 )
 
             async for raw_line in resp.aiter_lines():

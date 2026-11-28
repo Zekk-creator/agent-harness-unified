@@ -57,6 +57,14 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
+国内网络如果拉取 PyPI 超时，可以覆盖构建参数：
+
+```bash
+PYTHON_VERSION=3.12 \
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+docker compose up --build -d
+```
+
 - 健康检查：`GET /healthz`
 - 就绪探针：`GET /readyz`
 - OpenAPI：`http://localhost:8000/docs`

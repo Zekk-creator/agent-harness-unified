@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from agent_harness.core.api_keys import hash_api_key
+from agent_harness.core.metrics import METRICS
 from agent_harness.core.errors import (
     ConcurrencyConflictError,
     GuardrailViolationError,
@@ -82,6 +84,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         count = await app_container.storage.increment_rate_limit(tenant_id, window)
         if count <= quota.max_requests_per_minute:
             return None
+        METRICS.inc(
+            "harness_quota_rejections_total",
+            {"reason": "rate_limit", "tenant": tenant_id},
+        )
         return JSONResponse(
             status_code=429,
             headers={"Retry-After": "60"},
@@ -104,6 +110,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if quota.max_concurrent_runs > 0:
             active = await app_container.storage.count_active_runs(tenant_id)
             if active >= quota.max_concurrent_runs:
+                METRICS.inc(
+                    "harness_quota_rejections_total",
+                    {"reason": "concurrency", "tenant": tenant_id},
+                )
                 raise TenantQuotaExceededError(
                     "tenant concurrent run quota exceeded",
                     code="TENANT_CONCURRENCY_EXCEEDED",
@@ -117,6 +127,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 tenant_id, utc_now().date()
             )
             if usage.tokens_used >= quota.max_tokens_per_day:
+                METRICS.inc(
+                    "harness_quota_rejections_total",
+                    {"reason": "tokens_per_day", "tenant": tenant_id},
+                )
                 raise TenantQuotaExceededError(
                     "tenant daily token quota exceeded",
                     code="TENANT_TOKEN_QUOTA_EXCEEDED",
@@ -190,6 +204,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return None, await idempotent_run(existing, request_hash)
 
     async def idempotent_replay(run_state: RunState) -> AsyncIterator[str]:
+        METRICS.inc("harness_idempotency_replays_total", {"mode": "stream"})
         yield StreamEvent(
             event="run.started",
             run_id=run_state.run_id,
@@ -331,6 +346,28 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return limited
         return await call_next(request)
 
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        started = time.perf_counter()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            path = getattr(route, "path", None) or request.url.path
+            labels = {"method": request.method, "path": path}
+            METRICS.inc(
+                "harness_http_requests_total",
+                {**labels, "status": str(status_code)},
+            )
+            METRICS.observe(
+                "harness_http_request_duration_seconds",
+                time.perf_counter() - started,
+                labels,
+            )
+
     @app.on_event("startup")
     async def _startup() -> None:
         await app_container.startup()
@@ -391,6 +428,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             "storage": app_container.settings.storage_backend,
             "provider": app_container.settings.provider,
         }
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            METRICS.render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+        )
 
     # --- Tools ---
     @app.get("/v1/tools")
@@ -506,6 +550,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 raise ConcurrencyConflictError(
                     "Idempotency-Key is already in progress; retry after the run finishes"
                 )
+            METRICS.inc("harness_idempotency_replays_total", {"mode": "sync"})
             rendered = await app_container.runtime.render_run_state(existing)
             return rendered.to_dict()
         run_state = await app_container.runtime.run_and_return(

@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 from agent_harness.core.engine import AgentRuntime
+from agent_harness.core.metrics import METRICS
 from agent_harness.core.types import RunState, RunStatus, new_id, utc_now
 from agent_harness.storage.base import StorageBackend
 
@@ -60,6 +61,7 @@ class RunWorker:
                 await self._sleep(self.poll_interval)
                 continue
 
+            METRICS.inc("harness_worker_claims_total")
             await self._execute(run_state)
 
     async def _sleep(self, timeout: float) -> None:

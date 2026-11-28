@@ -19,6 +19,7 @@ from agent_harness.core.errors import (
     NotFoundError,
     RunCancelledError,
 )
+from agent_harness.core.metrics import METRICS
 from agent_harness.core.middleware import (
     Middleware,
     MiddlewareContext,
@@ -889,6 +890,14 @@ class AgentRuntime:
                         cached_ok = False
 
             if cached_output is not None:
+                METRICS.inc(
+                    "harness_tool_calls_total",
+                    {
+                        "tool": tool_call.name,
+                        "status": "replayed",
+                        "tenant": tool_context.tenant_id,
+                    },
+                )
                 cached_result = ToolResult(
                     tool_call_id=tool_call.id,
                     tool_name=tool_call.name,
@@ -936,10 +945,24 @@ class AgentRuntime:
                 kind="tool",
                 attributes={"step": step, "tool_call_id": tool_call.id},
             ) as tool_span:
+                tool_started = time.perf_counter()
                 result: ToolResult = await self.tool_executor.execute(
                     tool_call,
                     context=replace(tool_context, idempotency_key=idempotency_key),
                     allowed_tools=allowed_tools,
+                )
+                METRICS.inc(
+                    "harness_tool_calls_total",
+                    {
+                        "tool": tool_call.name,
+                        "status": "ok" if result.ok else "error",
+                        "tenant": tool_context.tenant_id,
+                    },
+                )
+                METRICS.observe(
+                    "harness_tool_duration_seconds",
+                    time.perf_counter() - tool_started,
+                    {"tool": tool_call.name, "tenant": tool_context.tenant_id},
                 )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
                 if tool_call.name != "read_artifact":
@@ -1062,6 +1085,26 @@ class AgentRuntime:
         await self.storage.save_checkpoint(ckpt)
 
     async def _record_tenant_usage(self, session: Session, run_state: RunState) -> None:
+        METRICS.inc(
+            "harness_runs_total",
+            {"status": run_state.status.value, "tenant": session.tenant_id},
+        )
+        finished = run_state.completed_at or utc_now()
+        METRICS.observe(
+            "harness_run_duration_seconds",
+            max(0.0, (finished - run_state.started_at).total_seconds()),
+            {"tenant": session.tenant_id},
+        )
+        for kind, amount in (
+            ("prompt", run_state.usage.prompt_tokens),
+            ("completion", run_state.usage.completion_tokens),
+        ):
+            if amount:
+                METRICS.inc(
+                    "harness_llm_tokens_total",
+                    {"kind": kind, "tenant": session.tenant_id},
+                    amount,
+                )
         try:
             await self.storage.add_tenant_usage(
                 session.tenant_id,

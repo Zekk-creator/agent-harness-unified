@@ -14,6 +14,8 @@
 - **后台 Worker**：`POST /v1/runs/async` 只入队，worker 通过 DB 租约抢占 `PENDING` run，
   API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收。
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
+- **指标**：`GET /metrics` 暴露 Prometheus 文本指标（HTTP、run、tool、token、配额拒绝、
+  worker 抢占、幂等 replay），无第三方依赖。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -56,7 +58,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 64 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 68 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -211,6 +213,30 @@ harness show-quota --tenant acme
 - `TENANT_TOKEN_QUOTA_EXCEEDED`：当日已用 token 超过上限，下一次创建 run 时拦截；
 - 每日用量在 run 进入终态时记账。
 
+## 指标与可观测
+
+```bash
+curl http://localhost:8000/metrics
+```
+
+内置 Prometheus 指标：
+
+| 指标 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `harness_http_requests_total` | counter | method/path/status |
+| `harness_http_request_duration_seconds` | histogram | HTTP 延迟 |
+| `harness_runs_total` | counter | tenant/status |
+| `harness_run_duration_seconds` | histogram | run 墙钟耗时 |
+| `harness_llm_tokens_total` | counter | tenant/kind(prompt/completion) |
+| `harness_tool_calls_total` | counter | tenant/tool/status |
+| `harness_tool_duration_seconds` | histogram | 工具耗时 |
+| `harness_quota_rejections_total` | counter | reason(rate_limit/concurrency/tokens_per_day) |
+| `harness_worker_claims_total` | counter | worker 抢占次数 |
+| `harness_idempotency_replays_total` | counter | sync/stream replay |
+
+`/metrics`、`/healthz`、`/readyz` 不要求 API Key；生产建议只在内网/监控网段暴露。
+指标是进程内聚合，多副本时由 Prometheus 分别抓取后汇总。
+
 ## 数据生命周期
 
 消息分页（游标为 `seq_no`，返回按时间升序）：
@@ -340,3 +366,4 @@ uv run ruff check src tests
 - 异步 run 没有事件持久化/SSE 重放；长任务超过租约时间目前不会自动续租，需要把
   `HARNESS_WORKER_LEASE_SECONDS` 设大或后续补 heartbeat。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
+- 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。

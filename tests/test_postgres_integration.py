@@ -16,6 +16,8 @@ from pathlib import Path
 import asyncpg
 
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
+from agent_harness.core.pii import VaultCipher
+from agent_harness.core.rotation import VaultKeyRotation
 from agent_harness.core.errors import ApprovalExpiredError, ConcurrencyConflictError
 from agent_harness.core.types import (
     ApiKey,
@@ -285,6 +287,31 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(cancelled_approval)
         self.assertEqual(cancelled_approval.status, ApprovalStatus.CANCELLED)
 
+
+    async def test_vault_key_rotation(self) -> None:
+        old = VaultCipher("old-secret", key_id="v1")
+        new = VaultCipher(
+            "new-secret", key_id="v2", previous_keys={"v1": "old-secret"}
+        )
+        session = await self.storage.create_session(Session(title="rotate"))
+        vault = {
+            "forward_map": {"13812345678": "[PHONE_1]"},
+            "reverse_map": {},
+            "counters": {"PHONE": 1},
+        }
+        await self.storage.save_session_vault(
+            session.session_id, old.encrypt(vault)
+        )
+        result = await VaultKeyRotation(self.storage, old, new).run()
+        self.assertEqual(result.rotated, 1)
+        loaded = await self.storage.get_session(session.session_id)
+        self.assertEqual(loaded.pii_vault["__key_id__"], "v2")
+        self.assertEqual(
+            VaultCipher("new-secret", key_id="v2").decrypt(loaded.pii_vault),
+            vault,
+        )
+        rerun = await VaultKeyRotation(self.storage, old, new).run()
+        self.assertEqual(rerun.rotated, 0)
 
     async def test_message_pagination_and_session_delete(self) -> None:
         session = await self.storage.create_session(Session(title="pg-pages"))

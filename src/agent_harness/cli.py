@@ -14,6 +14,8 @@ from rich.table import Table
 
 from agent_harness.config import load_settings
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
+from agent_harness.core.pii import VaultCipher
+from agent_harness.core.rotation import VaultKeyRotation
 from agent_harness.core.types import ApiKey, Session, TenantQuota, utc_now
 from agent_harness.server.app import create_app
 from agent_harness.server.deps import build_container
@@ -287,6 +289,57 @@ def purge_command(older_than_days: int, tenant: str | None, dry_run: bool) -> No
             f"[bold green]Purged:[/] sessions={sessions} "
             f"idempotency={idempotency} rate_windows={windows}"
         )
+
+
+@cli.command("rotate-vault-key")
+@click.option(
+    "--old-secret-key",
+    envvar="HARNESS_OLD_SECRET_KEY",
+    required=True,
+    help="Current key material used to decrypt existing vaults.",
+)
+@click.option(
+    "--new-secret-key",
+    envvar="HARNESS_NEW_SECRET_KEY",
+    required=True,
+    help="New active key material.",
+)
+@click.option("--old-key-id", default="v1", show_default=True)
+@click.option("--new-key-id", default="v2", show_default=True)
+@click.option("--batch-size", default=100, show_default=True, type=int)
+@click.option("--dry-run", is_flag=True, default=False)
+def rotate_vault_key_command(
+    old_secret_key: str,
+    new_secret_key: str,
+    old_key_id: str,
+    new_key_id: str,
+    batch_size: int,
+    dry_run: bool,
+) -> None:
+    """Re-encrypt all session vaults from old key to new key."""
+    settings = load_settings()
+    old_cipher = VaultCipher(old_secret_key, key_id=old_key_id)
+    new_cipher = VaultCipher(new_secret_key, key_id=new_key_id)
+
+    async def _run():
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            rotation = VaultKeyRotation(storage, old_cipher, new_cipher)
+            return await rotation.run(batch_size=batch_size, dry_run=dry_run)
+        finally:
+            await storage.close()
+
+    result = asyncio.run(_run())
+    console.print(
+        f"[bold green]Vault rotation[/] dry_run={result.dry_run} "
+        f"scanned={result.scanned} rotated={result.rotated} "
+        f"skipped={result.skipped} conflicts={result.conflicts} failed={result.failed}"
+    )
+    for error in result.errors[:10]:
+        console.print(f"[red]{error}[/]")
 
 
 @cli.command()

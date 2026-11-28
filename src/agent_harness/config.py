@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,19 @@ def _env_int(name: str, default: int) -> int:
     if raw is None or not raw.strip():
         return default
     return int(raw.strip())
+
+
+def _env_json_dict(name: str) -> dict[str, str]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key): str(value) for key, value in data.items() if value}
 
 
 def _env_float(name: str, default: float) -> float:
@@ -70,6 +84,11 @@ class RuntimeSettings:
     tool_output_max_chars: int = 4000
     max_consecutive_repeats: int = 2
     secret_key: str = ""
+    vault_key_id: str = "v1"
+    previous_secret_keys: dict[str, str] = field(default_factory=dict)
+    kms_url: str = ""
+    kms_token: str = ""
+    kms_timeout_seconds: float = 5.0
     enable_pii_redaction: bool = True
     enable_summary_compaction: bool = True
     require_approval_for_high_risk: bool = True
@@ -153,6 +172,11 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),
             max_consecutive_repeats=_env_int("HARNESS_MAX_CONSECUTIVE_REPEATS", 2),
             secret_key=os.getenv("HARNESS_SECRET_KEY", ""),
+            vault_key_id=os.getenv("HARNESS_VAULT_KEY_ID", "v1"),
+            previous_secret_keys=_env_json_dict("HARNESS_VAULT_PREVIOUS_KEYS"),
+            kms_url=os.getenv("HARNESS_KMS_URL", ""),
+            kms_token=os.getenv("HARNESS_KMS_TOKEN", ""),
+            kms_timeout_seconds=_env_float("HARNESS_KMS_TIMEOUT_SECONDS", 5.0),
             enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
             enable_summary_compaction=_env_bool("HARNESS_ENABLE_SUMMARY_COMPACTION", True),
             require_approval_for_high_risk=_env_bool(

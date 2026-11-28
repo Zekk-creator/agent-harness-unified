@@ -26,31 +26,108 @@ PII_PLACEHOLDER_INSTRUCTION = (
 )
 
 
-class VaultCipher:
-    """会话 PII vault 的落盘加密（Fernet）。
+class HttpKMSKeyProvider:
+    """通用 KMS/密钥服务适配器：GET {base_url}/keys/{key_id} -> {"secret": "..."}."""
 
-    `secret_key` 为空时退化为明文，保持本地开发/旧数据兼容；
-    生产应配置高熵随机值（例如 `openssl rand -hex 32`）。
+    def __init__(
+        self,
+        base_url: str,
+        token: str = "",
+        timeout_seconds: float = 5.0,
+        client: Any | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.timeout_seconds = timeout_seconds
+        self._client = client
+        self._cache: dict[str, str] = {}
+
+    def get_secret(self, key_id: str) -> str | None:
+        if key_id in self._cache:
+            return self._cache[key_id]
+        import httpx
+
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        if self._client is not None:
+            response = self._client.get(
+                f"{self.base_url}/keys/{key_id}", headers=headers
+            )
+            response.raise_for_status()
+            data = response.json()
+        else:
+            with httpx.Client(timeout=self.timeout_seconds) as client:
+                response = client.get(
+                    f"{self.base_url}/keys/{key_id}", headers=headers
+                )
+                response.raise_for_status()
+                data = response.json()
+        secret = data.get("secret") or data.get("key") if isinstance(data, dict) else None
+        if not secret:
+            raise ValueError(f"KMS did not return key material for '{key_id}'")
+        self._cache[key_id] = str(secret)
+        return str(secret)
+
+
+def _fernet_from_secret(secret: str) -> Fernet:
+    digest = hashlib.sha256(secret.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+class VaultCipher:
+    """会话 PII vault 的落盘加密（Fernet），支持 keyring 与轮换。
+
+    - 写入使用 active key，并记录 `__key_id__`；
+    - 读取按 key_id 选 key，缺失时尝试 active/previous（兼容旧密文）；
+    - `secret_key` 为空且无 KMS 时退化为明文。
     """
 
     ENCRYPTED_KEY = "__vault_enc__"
+    KEY_ID = "__key_id__"
 
-    def __init__(self, secret_key: str = "") -> None:
-        self._fernet: Fernet | None = None
+    def __init__(
+        self,
+        secret_key: str = "",
+        *,
+        key_id: str = "v1",
+        previous_keys: dict[str, str] | None = None,
+        kms_provider: HttpKMSKeyProvider | None = None,
+    ) -> None:
+        self.key_id = key_id or "v1"
+        self._kms_provider = kms_provider
+        self._fernets: dict[str, Fernet] = {}
+        self._active_secret_present = bool(secret_key) or kms_provider is not None
         if secret_key:
-            digest = hashlib.sha256(secret_key.encode("utf-8")).digest()
-            self._fernet = Fernet(base64.urlsafe_b64encode(digest))
+            self._fernets[self.key_id] = _fernet_from_secret(secret_key)
+        for old_key_id, old_secret in (previous_keys or {}).items():
+            if not old_secret or str(old_key_id) == self.key_id:
+                continue
+            self._fernets[str(old_key_id)] = _fernet_from_secret(str(old_secret))
 
     @property
     def enabled(self) -> bool:
-        return self._fernet is not None
+        return self._active_secret_present
+
+    def _fernet_for(self, key_id: str) -> Fernet | None:
+        if key_id in self._fernets:
+            return self._fernets[key_id]
+        if self._kms_provider is not None:
+            secret = self._kms_provider.get_secret(key_id)
+            if secret:
+                self._fernets[key_id] = _fernet_from_secret(secret)
+                return self._fernets[key_id]
+        return None
 
     def encrypt(self, vault: dict[str, Any]) -> dict[str, Any]:
-        if self._fernet is None or not vault:
+        if not self.enabled or not vault:
             return vault
+        fernet = self._fernet_for(self.key_id)
+        if fernet is None:
+            raise ValueError(
+                f"no encryption key available for active key id '{self.key_id}'"
+            )
         payload = json.dumps(vault, ensure_ascii=False).encode("utf-8")
-        token = self._fernet.encrypt(payload).decode("ascii")
-        return {self.ENCRYPTED_KEY: token}
+        token = fernet.encrypt(payload).decode("ascii")
+        return {self.ENCRYPTED_KEY: token, self.KEY_ID: self.key_id}
 
     def decrypt(self, stored: dict[str, Any] | None) -> dict[str, Any]:
         if not stored:
@@ -59,18 +136,31 @@ class VaultCipher:
         if not token:
             # 兼容未加密的历史数据
             return dict(stored)
-        if self._fernet is None:
-            raise ValueError(
-                "PII vault is encrypted but HARNESS_SECRET_KEY is not configured"
-            )
-        try:
-            decrypted = self._fernet.decrypt(str(token).encode("ascii"))
-        except InvalidToken as exc:
-            raise ValueError(
-                "failed to decrypt PII vault; check HARNESS_SECRET_KEY"
-            ) from exc
-        data = json.loads(decrypted.decode("utf-8"))
-        return data if isinstance(data, dict) else {}
+
+        key_id = stored.get(self.KEY_ID)
+        candidates: list[str]
+        if key_id:
+            candidates = [str(key_id)]
+        else:
+            candidates = [self.key_id, *self._fernets.keys()]
+        seen: set[str] = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            fernet = self._fernet_for(candidate)
+            if fernet is None:
+                continue
+            try:
+                decrypted = fernet.decrypt(str(token).encode("ascii"))
+            except InvalidToken:
+                continue
+            data = json.loads(decrypted.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        raise ValueError(
+            f"failed to decrypt PII vault (key_id={key_id or 'legacy'}); "
+            "check active/previous secret keys or KMS"
+        )
 
 
 @dataclass

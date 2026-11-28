@@ -210,6 +210,33 @@ class InMemoryStorage(StorageBackend):
             page = items[-limit:] if limit > 0 else []
             return [copy.deepcopy(item) for item in page], has_more
 
+    async def list_sessions_with_vault(
+        self, limit: int, after_session_id: str | None = None
+    ) -> list[Session]:
+        async with self._lock:
+            sessions = [
+                copy.deepcopy(session)
+                for session in self._sessions.values()
+                if session.pii_vault
+                and (
+                    after_session_id is None
+                    or session.session_id > after_session_id
+                )
+            ]
+        sessions.sort(key=lambda session: session.session_id)
+        return sessions[:limit]
+
+    async def update_session_vault_if(
+        self, session_id: str, expected: dict[str, Any], new_vault: dict[str, Any]
+    ) -> bool:
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.pii_vault != expected:
+                return False
+            session.pii_vault = copy.deepcopy(new_vault)
+            session.updated_at = utc_now()
+            return True
+
     async def delete_session(self, session_id: str) -> bool:
         async with self._lock:
             return self._delete_session_locked(session_id)

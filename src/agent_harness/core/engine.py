@@ -28,7 +28,12 @@ from agent_harness.core.middleware import (
     MiddlewarePipeline,
     PIIRedactionMiddleware,
 )
-from agent_harness.core.pii import PIIVault, PIISanitizer, VaultCipher
+from agent_harness.core.pii import (
+    HttpKMSKeyProvider,
+    PIIVault,
+    PIISanitizer,
+    VaultCipher,
+)
 from agent_harness.core.tracing import Tracer
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -77,7 +82,24 @@ class AgentRuntime:
         self.tool_registry = tool_registry
         self.settings = runtime_settings or RuntimeSettings()
         self.pii_sanitizer = pii_sanitizer or PIISanitizer()
-        self.vault_cipher = vault_cipher or VaultCipher(self.settings.secret_key)
+        if vault_cipher is not None:
+            self.vault_cipher = vault_cipher
+        else:
+            kms_provider = (
+                HttpKMSKeyProvider(
+                    self.settings.kms_url,
+                    self.settings.kms_token,
+                    self.settings.kms_timeout_seconds,
+                )
+                if self.settings.kms_url
+                else None
+            )
+            self.vault_cipher = VaultCipher(
+                secret_key=self.settings.secret_key,
+                key_id=self.settings.vault_key_id,
+                previous_keys=self.settings.previous_secret_keys,
+                kms_provider=kms_provider,
+            )
         self.context_manager = context_manager or ContextManager(
             max_context_tokens=self.settings.context_max_tokens,
             tool_output_max_chars=self.settings.tool_output_max_chars,

@@ -108,6 +108,17 @@ class StorageBackend(ABC):
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
 
+    # --- Vault key rotation ---
+    @abstractmethod
+    async def list_sessions_with_vault(
+        self, limit: int, after_session_id: str | None = None
+    ) -> list[Session]: ...
+
+    @abstractmethod
+    async def update_session_vault_if(
+        self, session_id: str, expected: dict[str, Any], new_vault: dict[str, Any]
+    ) -> bool: ...
+
     # --- Data lifecycle ---
     @abstractmethod
     async def delete_session(self, session_id: str) -> bool: ...

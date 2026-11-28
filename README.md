@@ -20,6 +20,8 @@
   自己的会话，admin 角色可跨用户；可用 HS256 secret 或 OIDC JWKS。
 - **审批流**：记录申请人/审批人，禁止自审，支持审批超时（`410 APPROVAL_EXPIRED`）
   与升级标记；`approver`/`admin` 角色可跨用户处理审批。
+- **密钥轮换**：vault 密文带 `__key_id__`，支持 active/previous keyring 与
+  `harness rotate-vault-key` 重加密；KMS 可通过通用 HTTP provider 接入。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -62,7 +64,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 75 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 80 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -264,6 +266,46 @@ harness purge --older-than-days 30 --dry-run
 harness purge --older-than-days 30 --tenant acme
 ```
 
+## 密钥轮换与 KMS
+
+vault 密文格式：
+
+```json
+{"__vault_enc__": "...", "__key_id__": "v1"}
+```
+
+- `HARNESS_SECRET_KEY` + `HARNESS_VAULT_KEY_ID` 是 active key；
+- `HARNESS_VAULT_PREVIOUS_KEYS`（JSON）保留旧 key 用于读取：
+  ```env
+  HARNESS_SECRET_KEY=<new>
+  HARNESS_VAULT_KEY_ID=v2
+  HARNESS_VAULT_PREVIOUS_KEYS={"v1":"<old>"}
+  ```
+- 轮换存量：
+
+```bash
+HARNESS_OLD_SECRET_KEY=<old> HARNESS_NEW_SECRET_KEY=<new> \
+  harness rotate-vault-key --old-key-id v1 --new-key-id v2 --dry-run
+# 确认后去掉 --dry-run
+```
+
+重加密使用条件更新（`WHERE pii_vault = 旧密文`），避免覆盖并发写入；重复执行会跳过已轮换行。
+全部完成后再从 `HARNESS_VAULT_PREVIOUS_KEYS` 移除旧 key。
+
+### KMS
+
+配置 `HARNESS_KMS_URL` + `HARNESS_KMS_TOKEN` 后，底座通过通用 HTTP 契约取 key：
+
+```http
+GET {HARNESS_KMS_URL}/keys/{key_id}
+Authorization: Bearer {HARNESS_KMS_TOKEN}
+
+{"secret": "<key-material>"}
+```
+
+不绑定具体云厂商；AWS KMS/阿里云 KMS 可用一层 adapter/gateway 转成该契约。
+结果按 key_id 缓存在进程内。
+
 ## 审批流
 
 高危工具触发 HITL 后，审批记录包含：
@@ -416,3 +458,5 @@ uv run ruff check src tests
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
 - 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
+- vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。
+- KMS 适配器使用同步 HTTP + 进程内缓存，不包含云厂商 SDK、密钥版本发现或自动重试。

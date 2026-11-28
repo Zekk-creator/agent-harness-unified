@@ -482,6 +482,43 @@ class PostgresStorage(StorageBackend):
         page_rows = rows[:limit]
         return [self._row_to_message(row) for row in reversed(page_rows)], has_more
 
+    async def list_sessions_with_vault(
+        self, limit: int, after_session_id: str | None = None
+    ) -> list[Session]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT *
+                FROM harness_sessions
+                WHERE pii_vault <> '{}'::jsonb
+                  AND ($2::text IS NULL OR session_id > $2)
+                ORDER BY session_id ASC
+                LIMIT $1
+                """,
+                limit,
+                after_session_id,
+            )
+        return [self._row_to_session(row) for row in rows]
+
+    async def update_session_vault_if(
+        self, session_id: str, expected: dict[str, Any], new_vault: dict[str, Any]
+    ) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE harness_sessions
+                SET pii_vault = $3::jsonb, updated_at = NOW()
+                WHERE session_id = $1 AND pii_vault = $2::jsonb
+                RETURNING session_id
+                """,
+                session_id,
+                json.dumps(expected, ensure_ascii=False),
+                json.dumps(new_vault, ensure_ascii=False),
+            )
+        return updated is not None
+
     async def delete_session(self, session_id: str) -> bool:
         pool = self._require_pool()
         async with pool.acquire() as conn:

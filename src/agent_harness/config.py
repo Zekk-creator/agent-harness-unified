@@ -98,6 +98,15 @@ class RuntimeSettings:
 
 
 @dataclass(frozen=True)
+class OTelSettings:
+    enabled: bool = False
+    service_name: str = "agent-harness"
+    endpoint: str = "http://localhost:4318"
+    sample_ratio: float = 1.0
+    timeout_seconds: float = 5.0
+
+
+@dataclass(frozen=True)
 class JWTSettings:
     enabled: bool = False
     secret: str = ""
@@ -129,6 +138,7 @@ class HarnessSettings:
     postgres: PostgresSettings = field(default_factory=PostgresSettings)
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
     jwt: JWTSettings = field(default_factory=JWTSettings)
+    otel: OTelSettings = field(default_factory=OTelSettings)
 
 
 def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
@@ -198,5 +208,15 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             roles_claim=os.getenv("HARNESS_JWT_ROLES_CLAIM", "roles"),
             admin_role=os.getenv("HARNESS_JWT_ADMIN_ROLE", "admin"),
             leeway_seconds=_env_int("HARNESS_JWT_LEEWAY_SECONDS", 30),
+        ),
+        otel=OTelSettings(
+            enabled=_env_bool("HARNESS_OTEL_ENABLED", False),
+            service_name=os.getenv("HARNESS_OTEL_SERVICE_NAME", "agent-harness"),
+            endpoint=os.getenv(
+                "HARNESS_OTEL_EXPORTER_OTLP_ENDPOINT",
+                os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"),
+            ),
+            sample_ratio=_env_float("HARNESS_OTEL_SAMPLE_RATIO", 1.0),
+            timeout_seconds=_env_float("HARNESS_OTEL_TIMEOUT_SECONDS", 5.0),
         ),
     )

@@ -76,6 +76,7 @@ class AgentRuntime:
         context_manager: ContextManager | None = None,
         pii_sanitizer: PIISanitizer | None = None,
         vault_cipher: VaultCipher | None = None,
+        otel_tracer: Any | None = None,
     ) -> None:
         self.provider = provider
         self.storage = storage
@@ -118,7 +119,7 @@ class AgentRuntime:
                 else []
             )
         )
-        self.tracer = Tracer(self.storage)
+        self.tracer = Tracer(self.storage, otel_tracer=otel_tracer)
         self.tool_registry.register_system(create_artifact_tool(self.storage))
 
     async def run(

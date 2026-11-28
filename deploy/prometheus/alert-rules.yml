@@ -1,0 +1,47 @@
+groups:
+  - name: harness
+    interval: 30s
+    rules:
+      - alert: HarnessRunFailureRate
+        expr: |
+          sum(rate(harness_runs_total{status="failed"}[5m]))
+          / clamp_min(sum(rate(harness_runs_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent run failure rate > 5%"
+          description: "Tenant run failures are elevated for 5 minutes."
+
+      - alert: HarnessRunP95LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(harness_run_duration_seconds_bucket[5m])) by (le)
+          ) > 60
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent run P95 latency > 60s"
+          description: "Runs are slow; check LLM/tool spans in the tracing backend."
+
+      - alert: HarnessHttp5xxRate
+        expr: |
+          sum(rate(harness_http_requests_total{status=~"5.."}[5m]))
+          / clamp_min(sum(rate(harness_http_requests_total[5m])), 0.001) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Harness API 5xx rate > 1%"
+          description: "API error rate is elevated."
+
+      - alert: HarnessQuotaRejectionsSpike
+        expr: sum(rate(harness_quota_rejections_total[5m])) > 5
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Tenant quota rejections spike"
+          description: "A tenant is hitting rate/concurrency/token limits."

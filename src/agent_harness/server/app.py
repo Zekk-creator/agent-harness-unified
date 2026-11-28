@@ -424,6 +424,30 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return limited
         return await call_next(request)
 
+    if app_container.otel_tracer is not None:
+        from opentelemetry.propagate import extract
+        from opentelemetry.trace import Status, StatusCode
+
+        @app.middleware("http")
+        async def otel_http_middleware(request: Request, call_next):
+            parent_context = extract(dict(request.headers))
+            with app_container.otel_tracer.start_as_current_span(
+                f"{request.method} {request.url.path}",
+                context=parent_context,
+            ) as span:
+                span.set_attribute("http.method", request.method)
+                span.set_attribute("http.target", request.url.path)
+                try:
+                    response = await call_next(request)
+                except Exception as exc:
+                    span.record_exception(exc)
+                    span.set_status(Status(StatusCode.ERROR, str(exc)))
+                    raise
+                span.set_attribute("http.status_code", response.status_code)
+                if response.status_code >= 500:
+                    span.set_status(Status(StatusCode.ERROR))
+                return response
+
     @app.middleware("http")
     async def metrics_middleware(request: Request, call_next):
         started = time.perf_counter()

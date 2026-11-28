@@ -22,6 +22,8 @@
   与升级标记；`approver`/`admin` 角色可跨用户处理审批。
 - **密钥轮换**：vault 密文带 `__key_id__`，支持 active/previous keyring 与
   `harness rotate-vault-key` 重加密；KMS 可通过通用 HTTP provider 接入。
+- **OTel/告警**：可选 OTLP tracing（HTTP/run/LLM/tool span、traceparent 传播）；
+  附 Prometheus + Alertmanager + Jaeger 的 compose 观测栈与核心告警规则。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -64,7 +66,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 80 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 83 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -243,6 +245,39 @@ curl http://localhost:8000/metrics
 
 `/metrics`、`/healthz`、`/readyz` 不要求 API Key；生产建议只在内网/监控网段暴露。
 指标是进程内聚合，多副本时由 Prometheus 分别抓取后汇总。
+
+## OTel Tracing / Prometheus 告警栈
+
+启用 OTel 导出：
+
+```env
+HARNESS_OTEL_ENABLED=true
+HARNESS_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+HARNESS_OTEL_SERVICE_NAME=agent-harness
+HARNESS_OTEL_SAMPLE_RATIO=1.0
+```
+
+启动本地观测栈（Jaeger + Prometheus + Alertmanager + webhook sink）：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up --build -d
+```
+
+| 组件 | 地址 |
+| :--- | :--- |
+| Jaeger UI | http://localhost:16686 |
+| Prometheus | http://localhost:9090 |
+| Alertmanager | http://localhost:9093 |
+| Alert webhook sink | http://localhost:9099/alerts |
+
+- OTel span 名称：`agent.run`、`llm.step.*`、`tool.*`、`METHOD /path`；
+- 传入的 `traceparent` 会被提取，HTTP → run → LLM/tool 形成一条 trace；
+- Prometheus 抓取 `harness-api:8000/metrics`，规则见
+  `deploy/prometheus/alert-rules.yml`：
+  run 失败率、run P95 延迟、HTTP 5xx、配额拒绝突增；
+- Alertmanager 默认把告警 POST 到 `alert-sink`；生产把
+  `deploy/alertmanager/alertmanager.yml` 的 webhook URL 换成飞书/钉钉/Slack/PagerDuty；
+- `deploy/alert-sink.py` 只是本地演示接收器，会打印告警 JSON。
 
 ## 数据生命周期
 
@@ -460,3 +495,5 @@ uv run ruff check src tests
 - 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。
 - KMS 适配器使用同步 HTTP + 进程内缓存，不包含云厂商 SDK、密钥版本发现或自动重试。
+- OTel 只做服务端导出；尚未 instrument 出站 httpx/OpenAI 请求，traceparent 只做入站传播。
+- 本次只验证了观测栈 compose 配置，未在本机实际拉取/运行 Jaeger/Prometheus/Alertmanager 容器。

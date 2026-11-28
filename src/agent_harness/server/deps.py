@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from agent_harness.config import HarnessSettings, load_settings
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.worker import RunWorker
+from agent_harness.core.otel import get_otel_tracer, setup_otel
 from agent_harness.core.middleware import (
     AuditLogMiddleware,
     Middleware,
@@ -31,6 +33,8 @@ class HarnessContainer:
     tool_registry: ToolRegistry
     runtime: AgentRuntime
     worker: RunWorker | None = None
+    otel_provider: Any | None = None
+    otel_tracer: Any | None = None
 
     async def startup(self) -> None:
         await self.storage.initialize()
@@ -47,6 +51,9 @@ class HarnessContainer:
         if self.worker is not None:
             await self.worker.stop()
             self.worker = None
+        if self.otel_provider is not None:
+            self.otel_provider.shutdown()
+            self.otel_provider = None
         await self.provider.aclose()
         await self.storage.close()
 
@@ -96,12 +103,15 @@ def build_container(
     if extra_middlewares:
         middlewares.extend(extra_middlewares)
 
+    otel_provider = setup_otel(cfg.otel)
+    otel_tracer = get_otel_tracer() if otel_provider is not None else None
     runtime = AgentRuntime(
         provider=provider,
         storage=storage,
         tool_registry=tool_registry,
         runtime_settings=cfg.runtime,
         middlewares=middlewares,
+        otel_tracer=otel_tracer,
     )
     return HarnessContainer(
         settings=cfg,
@@ -109,4 +119,6 @@ def build_container(
         provider=provider,
         tool_registry=tool_registry,
         runtime=runtime,
+        otel_provider=otel_provider,
+        otel_tracer=otel_tracer,
     )

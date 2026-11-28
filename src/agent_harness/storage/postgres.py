@@ -19,6 +19,7 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     ToolCall,
+    ToolInvocation,
     TraceSpan,
     Usage,
     new_id,
@@ -204,6 +205,80 @@ class PostgresStorage(StorageBackend):
             )
         if row is None:
             raise NotFoundError(f"Session '{session_id}' not found")
+
+    async def begin_tool_invocation(
+        self, invocation: ToolInvocation
+    ) -> ToolInvocation | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            inserted = await conn.fetchrow(
+                """
+                INSERT INTO harness_tool_invocations (
+                    invocation_id, run_id, session_id, tool_call_id, tool_name,
+                    idempotency_key, status, output, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                ON CONFLICT (run_id, tool_call_id) DO NOTHING
+                RETURNING invocation_id
+                """,
+                invocation.invocation_id,
+                invocation.run_id,
+                invocation.session_id,
+                invocation.tool_call_id,
+                invocation.tool_name,
+                invocation.idempotency_key,
+                invocation.status,
+                invocation.output,
+                invocation.created_at,
+                invocation.updated_at,
+            )
+            if inserted is not None:
+                return None
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM harness_tool_invocations
+                WHERE run_id = $1 AND tool_call_id = $2
+                """,
+                invocation.run_id,
+                invocation.tool_call_id,
+            )
+        return self._row_to_invocation(row) if row is not None else None
+
+    async def finish_tool_invocation(
+        self, run_id: str, tool_call_id: str, status: str, output: str | None
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE harness_tool_invocations
+                SET status = $3, output = $4, updated_at = $5
+                WHERE run_id = $1 AND tool_call_id = $2
+                RETURNING invocation_id
+                """,
+                run_id,
+                tool_call_id,
+                status,
+                output,
+                utc_now(),
+            )
+        if updated is None:
+            raise NotFoundError(f"Tool invocation '{run_id}/{tool_call_id}' not found")
+
+    async def get_tool_invocation(
+        self, run_id: str, tool_call_id: str
+    ) -> ToolInvocation | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM harness_tool_invocations
+                WHERE run_id = $1 AND tool_call_id = $2
+                """,
+                run_id,
+                tool_call_id,
+            )
+        return self._row_to_invocation(row) if row is not None else None
 
     async def save_artifact(self, session_id: str, run_id: str, content: str) -> str:
         artifact_id = new_id("art")
@@ -719,6 +794,21 @@ class PostgresStorage(StorageBackend):
             review_comment=row["review_comment"],
             created_at=row["created_at"],
             decided_at=row["decided_at"],
+        )
+
+    @staticmethod
+    def _row_to_invocation(row: Any) -> ToolInvocation:
+        return ToolInvocation(
+            invocation_id=row["invocation_id"],
+            run_id=row["run_id"],
+            session_id=row["session_id"],
+            tool_call_id=row["tool_call_id"],
+            tool_name=row["tool_name"],
+            idempotency_key=row["idempotency_key"],
+            status=row["status"],
+            output=row["output"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
         )
 
     @staticmethod

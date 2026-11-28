@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -22,7 +24,7 @@ from agent_harness.core.middleware import (
     MiddlewarePipeline,
     PIIRedactionMiddleware,
 )
-from agent_harness.core.pii import PIIVault, PIISanitizer
+from agent_harness.core.pii import PIIVault, PIISanitizer, VaultCipher
 from agent_harness.core.tracing import Tracer
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -37,6 +39,7 @@ from agent_harness.core.types import (
     Session,
     StreamEvent,
     ToolCall,
+    ToolInvocation,
     ToolResult,
     utc_now,
 )
@@ -62,12 +65,14 @@ class AgentRuntime:
         middlewares: list[Middleware] | None = None,
         context_manager: ContextManager | None = None,
         pii_sanitizer: PIISanitizer | None = None,
+        vault_cipher: VaultCipher | None = None,
     ) -> None:
         self.provider = provider
         self.storage = storage
         self.tool_registry = tool_registry
         self.settings = runtime_settings or RuntimeSettings()
         self.pii_sanitizer = pii_sanitizer or PIISanitizer()
+        self.vault_cipher = vault_cipher or VaultCipher(self.settings.secret_key)
         self.context_manager = context_manager or ContextManager(
             max_context_tokens=self.settings.context_max_tokens,
             tool_output_max_chars=self.settings.tool_output_max_chars,
@@ -132,7 +137,7 @@ class AgentRuntime:
         loaded = await self.storage.get_run(run_id_holder[0])
         if loaded is None:
             raise NotFoundError(f"Run '{run_id_holder[0]}' not found")
-        return loaded
+        return await self.render_run_state(loaded)
 
     async def stream_run(
         self,
@@ -157,7 +162,7 @@ class AgentRuntime:
         )
         run_state = await self.storage.create_run(run_state)
 
-        vault = PIIVault.from_dict(session.pii_vault)
+        vault = self._load_vault(session)
         safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         user_msg = Message(role=Role.USER, content=safe_user_input)
         await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
@@ -199,7 +204,7 @@ class AgentRuntime:
         loaded = await self.storage.get_run(run_id)
         if loaded is None:
             raise NotFoundError(f"Run '{run_id}' not found")
-        return loaded
+        return await self.render_run_state(loaded)
 
     async def stream_resume_run(
         self,
@@ -216,7 +221,7 @@ class AgentRuntime:
         session = await self.storage.get_session(run_state.session_id)
         if session is None:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
-        vault = PIIVault.from_dict(session.pii_vault)
+        vault = self._load_vault(session)
 
         if run_state.status != RunStatus.WAITING_APPROVAL:
             raise HarnessError(
@@ -503,7 +508,9 @@ class AgentRuntime:
 
                     if not assistant_msg.tool_calls:
                         run_state.status = RunStatus.COMPLETED
-                        run_state.final_output = self.pii_sanitizer.restore_text(
+                        # 落库存占位符；出口由 render_run_state / 事件负责还原
+                        run_state.final_output = assistant_msg.content
+                        rendered_output = self.pii_sanitizer.restore_text(
                             assistant_msg.content, vault
                         )
                         run_state.completed_at = utc_now()
@@ -516,7 +523,7 @@ class AgentRuntime:
                             run_id=run_state.run_id,
                             step=step,
                             data={
-                                "output": run_state.final_output,
+                                "output": rendered_output,
                                 "usage": run_state.usage.to_dict(),
                             },
                         )
@@ -650,6 +657,7 @@ class AgentRuntime:
             is_authorized = self.tool_registry.is_authorized(
                 tool_call.name, tool_context.roles
             )
+            spec = self.tool_registry.get(tool_call.name)
             needs_hitl = (
                 is_allowed
                 and is_authorized
@@ -691,6 +699,81 @@ class AgentRuntime:
                 await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
                 return True, events
 
+            is_high_risk = bool(
+                spec
+                and is_allowed
+                and is_authorized
+                and (
+                    spec.requires_approval
+                    or spec.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL}
+                )
+            )
+            idempotency_key = f"{run_state.run_id}:{tool_call.id}"
+            cached_output: str | None = None
+            cached_ok = True
+
+            if is_high_risk:
+                # 先写"开始执行"意图再调用工具。若进程在工具产生副作用后、结果落库前崩溃，
+                # 下次恢复会看到 started 状态并阻止重复执行（宁可结果未知，也不重复退款）。
+                existing_invocation = await self.storage.begin_tool_invocation(
+                    ToolInvocation(
+                        run_id=run_state.run_id,
+                        session_id=run_state.session_id,
+                        tool_call_id=tool_call.id,
+                        tool_name=tool_call.name,
+                        idempotency_key=idempotency_key,
+                    )
+                )
+                if existing_invocation is not None:
+                    if (
+                        existing_invocation.status == "succeeded"
+                        and existing_invocation.output is not None
+                    ):
+                        cached_output = existing_invocation.output
+                    elif existing_invocation.status == "started":
+                        cached_output = (
+                            "[底座保护] 该高危操作此前已开始执行但结果未知；"
+                            "为避免重复执行，本次不再调用工具。请按幂等键在业务系统核对结果。"
+                        )
+                        cached_ok = False
+                    else:
+                        cached_output = (
+                            f"[底座保护] 该高危操作此前执行失败（{existing_invocation.status}）；"
+                            "为避免重复执行，本次不再调用工具。"
+                        )
+                        cached_ok = False
+
+            if cached_output is not None:
+                cached_result = ToolResult(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    output=cached_output,
+                    ok=cached_ok,
+                )
+                tool_msg = Message(
+                    role=Role.TOOL,
+                    name=tool_call.name,
+                    tool_call_id=tool_call.id,
+                    content=cached_output,
+                    metadata={"ok": cached_ok, "replayed": True},
+                )
+                await self.storage.append_message(
+                    run_state.session_id, tool_msg, run_id=run_state.run_id
+                )
+                completed_tool_call_ids.add(tool_call.id)
+                completed_tool_messages[tool_call.id] = tool_msg
+                fingerprints.append(fingerprint)
+                run_state.metadata["tool_fingerprints"] = fingerprints
+                events.append(
+                    StreamEvent(
+                        event="tool.completed",
+                        run_id=run_state.run_id,
+                        step=step,
+                        data=cached_result.to_dict(),
+                    )
+                )
+                continue
+
             events.append(
                 StreamEvent(
                     event="tool.started",
@@ -710,7 +793,7 @@ class AgentRuntime:
             ) as tool_span:
                 result: ToolResult = await self.tool_executor.execute(
                     tool_call,
-                    context=tool_context,
+                    context=replace(tool_context, idempotency_key=idempotency_key),
                     allowed_tools=allowed_tools,
                 )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
@@ -718,6 +801,16 @@ class AgentRuntime:
                     result.output, result.truncated = await self._offload_tool_output(
                         run_state, result.output
                     )
+                if is_high_risk:
+                    try:
+                        await self.storage.finish_tool_invocation(
+                            run_state.run_id,
+                            tool_call.id,
+                            "succeeded" if result.ok else "failed",
+                            result.output,
+                        )
+                    except Exception:
+                        logger.warning("记录高危工具执行流水失败", exc_info=True)
                 tool_span.attributes.update(
                     {
                         "ok": result.ok,
@@ -824,7 +917,25 @@ class AgentRuntime:
         await self.storage.save_checkpoint(ckpt)
 
     async def _persist_vault(self, session_id: str, vault: PIIVault) -> None:
-        await self.storage.save_session_vault(session_id, vault.to_dict())
+        await self.storage.save_session_vault(
+            session_id, self.vault_cipher.encrypt(vault.to_dict())
+        )
+
+    def _load_vault(self, session: Session | None) -> PIIVault:
+        if session is None:
+            return PIIVault()
+        return PIIVault.from_dict(self.vault_cipher.decrypt(session.pii_vault))
+
+    async def render_run_state(self, run_state: RunState) -> RunState:
+        """返回出口视图：final_output 已按会话 vault 还原，存储层仍保留占位符。"""
+        session = await self.storage.get_session(run_state.session_id)
+        vault = self._load_vault(session)
+        rendered = copy.deepcopy(run_state)
+        if rendered.final_output:
+            rendered.final_output = self.pii_sanitizer.restore_text(
+                rendered.final_output, vault
+            )
+        return rendered
 
     async def preview_approval_arguments(self, approval_id: str) -> dict[str, Any]:
         """给审批界面使用：按会话 vault 还原明文参数，但不写回状态。"""
@@ -832,5 +943,5 @@ class AgentRuntime:
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
         session = await self.storage.get_session(approval.session_id)
-        vault = PIIVault.from_dict(session.pii_vault if session else None)
+        vault = self._load_vault(session)
         return self.pii_sanitizer.restore_payload(approval.arguments, vault)

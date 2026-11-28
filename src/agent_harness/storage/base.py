@@ -12,6 +12,7 @@ from agent_harness.core.types import (
     Message,
     RunState,
     Session,
+    ToolInvocation,
     TraceSpan,
 )
 
@@ -96,6 +97,22 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+
+    # --- High-risk tool invocations ---
+    @abstractmethod
+    async def begin_tool_invocation(
+        self, invocation: ToolInvocation
+    ) -> ToolInvocation | None: ...
+
+    @abstractmethod
+    async def finish_tool_invocation(
+        self, run_id: str, tool_call_id: str, status: str, output: str | None
+    ) -> None: ...
+
+    @abstractmethod
+    async def get_tool_invocation(
+        self, run_id: str, tool_call_id: str
+    ) -> ToolInvocation | None: ...
 
     # --- Artifacts ---
     @abstractmethod

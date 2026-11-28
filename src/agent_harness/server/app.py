@@ -213,7 +213,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.get("/v1/runs/{run_id}")
     async def get_run(run_id: str, request: Request) -> dict[str, Any]:
         run_state = await get_run_for_request(run_id, request)
-        return run_state.to_dict()
+        rendered = await app_container.runtime.render_run_state(run_state)
+        return rendered.to_dict()
 
     @app.post("/v1/runs/{run_id}/resume")
     async def resume_run(

@@ -15,7 +15,14 @@ from pathlib import Path
 import asyncpg
 
 from agent_harness.core.errors import ConcurrencyConflictError
-from agent_harness.core.types import Message, Role, RunState, RunStatus, Session
+from agent_harness.core.types import (
+    Message,
+    Role,
+    RunState,
+    RunStatus,
+    Session,
+    ToolInvocation,
+)
 from agent_harness.storage.postgres import PostgresStorage
 
 DEFAULT_DSN = "postgresql://postgres:postgres@localhost:5433/postgres"
@@ -114,6 +121,25 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             await self.storage.read_artifact(artifact_id, "other-session", 0, 5)
         )
+
+        invocation = ToolInvocation(
+            run_id=run.run_id,
+            session_id=session.session_id,
+            tool_call_id="call-1",
+            tool_name="danger",
+            idempotency_key=f"{run.run_id}:call-1",
+        )
+        self.assertIsNone(await self.storage.begin_tool_invocation(invocation))
+        existing = await self.storage.begin_tool_invocation(invocation)
+        self.assertIsNotNone(existing)
+        self.assertEqual(existing.status, "started")
+        await self.storage.finish_tool_invocation(
+            run.run_id, "call-1", "succeeded", "output"
+        )
+        finished = await self.storage.get_tool_invocation(run.run_id, "call-1")
+        self.assertIsNotNone(finished)
+        self.assertEqual(finished.status, "succeeded")
+        self.assertEqual(finished.output, "output")
 
 
 if __name__ == "__main__":

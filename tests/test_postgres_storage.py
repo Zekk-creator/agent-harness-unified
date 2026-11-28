@@ -81,6 +81,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
             "harness_approvals",
             "harness_trace_spans",
             "harness_artifacts",
+            "harness_tool_invocations",
         ]:
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
         self.assertIn("idx_harness_messages_session_seq_unique", sql)
@@ -144,6 +145,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
                 "003_session_tool_governance.sql",
                 "004_session_pii_vault.sql",
                 "005_artifacts.sql",
+                "006_tool_invocations.sql",
             ],
         )
 

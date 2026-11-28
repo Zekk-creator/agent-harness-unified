@@ -224,6 +224,36 @@ class Session:
 
 
 @dataclass
+class ToolInvocation:
+    """高危工具执行流水：用于崩溃恢复时的防重复执行与幂等键传递。"""
+
+    run_id: str
+    session_id: str
+    tool_call_id: str
+    tool_name: str
+    idempotency_key: str
+    status: str = "started"  # started | succeeded | failed
+    output: str | None = None
+    invocation_id: str = field(default_factory=lambda: new_id("inv"))
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "invocation_id": self.invocation_id,
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "idempotency_key": self.idempotency_key,
+            "status": self.status,
+            "output": self.output,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
 class ApprovalRequest:
     run_id: str
     session_id: str

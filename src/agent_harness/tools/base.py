@@ -22,6 +22,7 @@ class ToolContext:
     user_id: str = "anonymous"
     roles: tuple[str, ...] = ()
     pii_vault: PIIVault | None = None
+    idempotency_key: str = ""
 
     def has_any_role(self, required: tuple[str, ...]) -> bool:
         return not required or any(role in self.roles for role in required)

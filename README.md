@@ -1,7 +1,7 @@
 # Agent Harness — 统一 Agent 运行时底座
 
 由两个底座合并而来：保留 **FastAPI + SSE + PostgreSQL + Docker** 的应用壳，
-并移植运行时内核的 **工具治理、PII 双向还原、死循环熔断、摘要压缩与工件卸载**。
+并移植运行时内核的 **工具治理、PII 双向还原与加密落盘、死循环熔断、摘要压缩、工件卸载与高危操作防重复执行**。
 
 ## 核心能力
 
@@ -19,6 +19,11 @@
   工具输出/assistant 输出再脱敏，最终回复还原；vault 落库，重启后可继续。
   启用 PII 网关时会自动注入“占位符是合法值、必须原样传递”的系统约定，
   避免模型把 `[PHONE_1]` 当成无效手机号而拒绝调用工具。
+  `HARNESS_SECRET_KEY` 非空时，vault 以 Fernet 加密后落库；`final_output` 落库存占位符，
+  在 `run_and_return` / API / CLI 出口统一还原。
+- **高危操作防重复执行**：高危工具执行前先写 `harness_tool_invocations` 意图（started），
+  结果落库后标记 succeeded/failed。崩溃恢复时：succeeded 复用缓存输出；started 不再执行，
+  返回“结果未知”提示业务按 `ctx.idempotency_key` 核对；failed 不重试。
 - **上下文工程**：工具调用配对安全的窗口裁剪、滚动摘要压缩、超长输出外部卸载 +
   `read_artifact` 分页读取。
 - **可观测与审计**：trace span 落库、结构化审计中间件、分步 checkpoint。
@@ -28,7 +33,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq 唯一 / 003 工具治理 / 004 PII vault / 005 工件
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -44,7 +49,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 37 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 42 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -98,6 +103,7 @@ HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 | `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
 | `HARNESS_API_KEY` | 空 | 非空时启用 API Key 鉴权，并要求租户头 |
+| `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
 
 ## HTTP & SSE
 
@@ -182,6 +188,7 @@ class RefundArgs(BaseModel):
 )
 async def refund(args: RefundArgs, ctx: ToolContext) -> str:
     # ctx.tenant_id / ctx.user_id / ctx.session_id 可用于业务侧数据隔离
+    # ctx.idempotency_key 形如 'run_xxx:call_yyy'，可用于业务侧幂等
     return f"已为 {args.phone} 退款 {args.amount}"
 ```
 
@@ -214,16 +221,15 @@ uv run ruff check src tests
 ## 数据表
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
-`harness_approvals`、`harness_trace_spans`、`harness_artifacts`。
+`harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`。
 
 ## 已知边界
 
-- `pii_vault` 当前是明文 JSONB 落库；生产应做 KMS/信封加密或独立密钥存储。
-- `final_output` 是对外交付结果，按设计保存还原后的明文；若要求库中零明文，需要改为
-  “库里存占位符、API 出口再还原”。
+- `HARNESS_SECRET_KEY` 为空时 `pii_vault` 仍以明文落库；生产必须设置高熵密钥
+  （例如 `openssl rand -hex 32`），并妥善轮换。
 - API 层支持可选的 `HARNESS_API_KEY` + `X-Tenant-Id` 隔离；但 Key 是全局共享的，
   租户/角色头由调用方声明，不是完整身份认证。存储层查询仍按 ID，需要调用方始终走 API 层。
-- 高危工具仍是 at-least-once：工具已产生副作用但 tool 消息未落库时，重试可能重复执行；
-  业务工具应使用幂等键。
+- 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
+  需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
 - 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。
 - token 估算为启发式，最终以 provider 返回的 usage 为准。

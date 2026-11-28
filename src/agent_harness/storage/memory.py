@@ -15,6 +15,7 @@ from agent_harness.core.types import (
     Message,
     RunState,
     Session,
+    ToolInvocation,
     TraceSpan,
     new_id,
     utc_now,
@@ -34,6 +35,7 @@ class InMemoryStorage(StorageBackend):
         self._approvals: dict[str, ApprovalRequest] = {}
         self._spans: dict[str, list[TraceSpan]] = {}
         self._artifacts: dict[tuple[str, str], str] = {}
+        self._invocations: dict[tuple[str, str], ToolInvocation] = {}
 
     async def create_session(self, session: Session) -> Session:
         async with self._lock:
@@ -74,6 +76,38 @@ class InMemoryStorage(StorageBackend):
                 raise NotFoundError(f"Session '{session_id}' not found")
             session.metadata = copy.deepcopy(metadata)
             session.updated_at = utc_now()
+
+    async def begin_tool_invocation(
+        self, invocation: ToolInvocation
+    ) -> ToolInvocation | None:
+        key = (invocation.run_id, invocation.tool_call_id)
+        async with self._lock:
+            existing = self._invocations.get(key)
+            if existing is not None:
+                return copy.deepcopy(existing)
+            self._invocations[key] = copy.deepcopy(invocation)
+            return None
+
+    async def finish_tool_invocation(
+        self, run_id: str, tool_call_id: str, status: str, output: str | None
+    ) -> None:
+        key = (run_id, tool_call_id)
+        async with self._lock:
+            existing = self._invocations.get(key)
+            if existing is None:
+                raise NotFoundError(
+                    f"Tool invocation '{run_id}/{tool_call_id}' not found"
+                )
+            existing.status = status
+            existing.output = output
+            existing.updated_at = utc_now()
+
+    async def get_tool_invocation(
+        self, run_id: str, tool_call_id: str
+    ) -> ToolInvocation | None:
+        async with self._lock:
+            existing = self._invocations.get((run_id, tool_call_id))
+            return copy.deepcopy(existing) if existing else None
 
     async def save_artifact(self, session_id: str, run_id: str, content: str) -> str:
         artifact_id = new_id("art")

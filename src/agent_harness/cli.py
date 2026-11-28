@@ -125,6 +125,9 @@ def doctor() -> None:
     table.add_row("Max Steps", str(settings.runtime.max_steps))
     table.add_row("Max Total Tokens", str(settings.runtime.max_total_tokens))
     table.add_row("PII Redaction", str(settings.runtime.enable_pii_redaction))
+    table.add_row(
+        "Vault Encryption", "enabled" if settings.runtime.secret_key else "disabled"
+    )
     table.add_row("HITL High-Risk Gate", str(settings.runtime.require_approval_for_high_risk))
     console.print(table)
 

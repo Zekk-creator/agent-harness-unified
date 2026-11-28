@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -12,6 +12,8 @@ class CreateSessionRequest(BaseModel):
     user_id: str = "anonymous"
     title: str = ""
     system_prompt: str = "You are a reliable enterprise AI assistant."
+    allowed_tools: Optional[List[str]] = None
+    user_roles: List[str] = Field(default_factory=lambda: ["user"])
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 

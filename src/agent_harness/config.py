@@ -68,6 +68,7 @@ class RuntimeSettings:
     run_timeout_seconds: float = 180.0
     context_max_tokens: int = 16000
     tool_output_max_chars: int = 4000
+    max_consecutive_repeats: int = 2
     enable_pii_redaction: bool = True
     require_approval_for_high_risk: bool = True
 
@@ -119,6 +120,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             run_timeout_seconds=_env_float("HARNESS_RUN_TIMEOUT_SECONDS", 180.0),
             context_max_tokens=_env_int("HARNESS_CONTEXT_MAX_TOKENS", 16000),
             tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),
+            max_consecutive_repeats=_env_int("HARNESS_MAX_CONSECUTIVE_REPEATS", 2),
             enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
             require_approval_for_high_risk=_env_bool(
                 "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True

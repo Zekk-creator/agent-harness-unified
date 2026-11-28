@@ -291,6 +291,50 @@ class TestAgentRuntimeAndHITL(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed.status, RunStatus.COMPLETED)
         self.assertEqual(executed["n"], 0, "已有 tool 响应的调用不应重复执行")
 
+    async def test_repeated_identical_tool_calls_trip_loop_detector(self) -> None:
+        provider = MockProvider(
+            responses=[
+                ModelResponse(
+                    tool_calls=[ToolCall(id=f"c_loop_{i}", name="utc_clock", arguments={})],
+                    finish_reason="tool_calls",
+                )
+                for i in range(3)
+            ]
+            + [ModelResponse(content="fresh run", finish_reason="stop")]
+        )
+        runtime = AgentRuntime(
+            provider=provider,
+            storage=self.storage,
+            tool_registry=self.registry,
+        )
+
+        run = await runtime.run_and_return(
+            session_id=self.session.session_id,
+            user_input="loop forever",
+        )
+
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertEqual(run.error_code, "LOOP_DETECTED")
+
+        messages = await self.storage.list_messages(self.session.session_id)
+        tool_messages = [msg for msg in messages if msg.role == Role.TOOL]
+        self.assertEqual(len(tool_messages), 3, "两次执行 + 一次熔断占位响应")
+        self.assertTrue(any("连续使用相同参数" in msg.content for msg in tool_messages))
+        for msg in messages:
+            if msg.role == Role.ASSISTANT:
+                for call in msg.tool_calls:
+                    self.assertTrue(
+                        any(tool_msg.tool_call_id == call.id for tool_msg in tool_messages),
+                        "熔断后也必须保持 tool_calls/tool 响应成对",
+                    )
+
+        # 新 run 的指纹窗口应重新开始，不受上一轮影响
+        second = await runtime.run_and_return(
+            session_id=self.session.session_id,
+            user_input="fresh question",
+        )
+        self.assertEqual(second.status, RunStatus.COMPLETED)
+
     async def test_budget_exceeded_marks_run_failed(self) -> None:
         provider = MockProvider(
             responses=[

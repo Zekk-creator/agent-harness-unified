@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from typing import Any, AsyncIterator
 
@@ -10,9 +12,11 @@ from agent_harness.core.context import ContextManager
 from agent_harness.core.errors import (
     BudgetExceededError,
     HarnessError,
+    LoopDetectedError,
     NotFoundError,
 )
 from agent_harness.core.middleware import Middleware, MiddlewareContext, MiddlewarePipeline
+from agent_harness.core.pii import PIIVault, PIISanitizer
 from agent_harness.core.tracing import Tracer
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -24,6 +28,7 @@ from agent_harness.core.types import (
     Role,
     RunState,
     RunStatus,
+    Session,
     StreamEvent,
     ToolCall,
     ToolResult,
@@ -31,6 +36,7 @@ from agent_harness.core.types import (
 )
 from agent_harness.providers.base import ModelProvider, ModelRequest
 from agent_harness.storage.base import StorageBackend
+from agent_harness.tools.base import ToolContext
 from agent_harness.tools.registry import ToolExecutor, ToolRegistry
 
 
@@ -46,17 +52,21 @@ class AgentRuntime:
         runtime_settings: RuntimeSettings | None = None,
         middlewares: list[Middleware] | None = None,
         context_manager: ContextManager | None = None,
+        pii_sanitizer: PIISanitizer | None = None,
     ) -> None:
         self.provider = provider
         self.storage = storage
         self.tool_registry = tool_registry
         self.settings = runtime_settings or RuntimeSettings()
+        self.pii_sanitizer = pii_sanitizer or PIISanitizer()
         self.context_manager = context_manager or ContextManager(
             max_context_tokens=self.settings.context_max_tokens,
             tool_output_max_chars=self.settings.tool_output_max_chars,
         )
         self.tool_executor = ToolExecutor(
-            self.tool_registry, context_manager=self.context_manager
+            self.tool_registry,
+            context_manager=self.context_manager,
+            pii_sanitizer=self.pii_sanitizer,
         )
         self.pipeline = MiddlewarePipeline(middlewares)
         self.tracer = Tracer(self.storage)
@@ -129,8 +139,11 @@ class AgentRuntime:
         )
         run_state = await self.storage.create_run(run_state)
 
-        user_msg = Message(role=Role.USER, content=user_input)
+        vault = PIIVault.from_dict(session.pii_vault)
+        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
+        user_msg = Message(role=Role.USER, content=safe_user_input)
         await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
+        await self._persist_vault(session_id, vault)
 
         yield StreamEvent(
             event="run.started",
@@ -141,6 +154,8 @@ class AgentRuntime:
 
         async for event in self._execute_loop(
             run_state=run_state,
+            session=session,
+            vault=vault,
             system_prompt=session.system_prompt,
             temperature=temperature,
             approved_tool_call_ids=set(),
@@ -183,6 +198,7 @@ class AgentRuntime:
         session = await self.storage.get_session(run_state.session_id)
         if session is None:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
+        vault = PIIVault.from_dict(session.pii_vault)
 
         if run_state.status != RunStatus.WAITING_APPROVAL:
             raise HarnessError(
@@ -250,6 +266,8 @@ class AgentRuntime:
 
         async for event in self._execute_loop(
             run_state=run_state,
+            session=session,
+            vault=vault,
             system_prompt=session.system_prompt,
             temperature=temperature,
             approved_tool_call_ids=approved_ids,
@@ -260,12 +278,22 @@ class AgentRuntime:
         self,
         *,
         run_state: RunState,
+        session: Session,
+        vault: PIIVault,
         system_prompt: str,
         temperature: float,
         approved_tool_call_ids: set[str],
     ) -> AsyncIterator[StreamEvent]:
         trace_id = run_state.metadata.setdefault("trace_id", self.tracer.new_trace_id())
         loop_start = time.monotonic()
+        tool_context = ToolContext(
+            session_id=run_state.session_id,
+            run_id=run_state.run_id,
+            tenant_id=session.tenant_id,
+            user_id=session.user_id,
+            roles=session.user_roles,
+            pii_vault=vault,
+        )
 
         try:
             async with self.tracer.span(
@@ -283,6 +311,8 @@ class AgentRuntime:
                         trace_id=trace_id,
                         parent_span_id=run_span.span_id,
                         approved_tool_call_ids=approved_tool_call_ids,
+                        tool_context=tool_context,
+                        allowed_tools=session.allowed_tools,
                     )
                     for ev in events:
                         yield ev
@@ -309,7 +339,7 @@ class AgentRuntime:
                     self._check_budgets(run_state, loop_start)
                     run_state.current_step += 1
                     step = run_state.current_step
-                    mw_ctx = MiddlewareContext(run_state=run_state, step=step)
+                    mw_ctx = MiddlewareContext(run_state=run_state, step=step, pii_vault=vault)
 
                     history = await self.storage.list_messages(run_state.session_id)
                     snapshot = self.context_manager.build_context(
@@ -320,7 +350,9 @@ class AgentRuntime:
 
                     request = ModelRequest(
                         messages=prompt_messages,
-                        tools=self.tool_registry.to_openai_tools(),
+                        tools=self.tool_registry.to_openai_tools(
+                            allowed_tools=session.allowed_tools
+                        ),
                         model=run_state.model,
                         temperature=temperature,
                     )
@@ -383,13 +415,16 @@ class AgentRuntime:
                     await self.storage.append_message(
                         run_state.session_id, assistant_msg, run_id=run_state.run_id
                     )
+                    await self._persist_vault(run_state.session_id, vault)
 
                     # Save step checkpoint after model decision
                     await self._save_checkpoint(run_state)
 
                     if not assistant_msg.tool_calls:
                         run_state.status = RunStatus.COMPLETED
-                        run_state.final_output = assistant_msg.content
+                        run_state.final_output = self.pii_sanitizer.restore_text(
+                            assistant_msg.content, vault
+                        )
                         run_state.completed_at = utc_now()
                         run_state = await self.storage.update_run(
                             run_state, expected_version=run_state.version
@@ -413,6 +448,8 @@ class AgentRuntime:
                         trace_id=trace_id,
                         parent_span_id=run_span.span_id,
                         approved_tool_call_ids=approved_tool_call_ids,
+                        tool_context=tool_context,
+                        allowed_tools=session.allowed_tools,
                     )
                     for ev in events:
                         yield ev
@@ -425,6 +462,7 @@ class AgentRuntime:
                     await self._save_checkpoint(run_state)
 
         except HarnessError as exc:
+            await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
             run_state.error_code = exc.code
             run_state.error_message = exc.message
@@ -438,6 +476,7 @@ class AgentRuntime:
                 data={"error_code": exc.code, "error_message": exc.message},
             )
         except Exception as exc:
+            await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
             run_state.error_code = "INTERNAL_ERROR"
             run_state.error_message = f"{type(exc).__name__}: {exc}"
@@ -459,11 +498,17 @@ class AgentRuntime:
         trace_id: str,
         parent_span_id: str,
         approved_tool_call_ids: set[str],
+        tool_context: ToolContext,
+        allowed_tools: list[str] | None,
     ) -> tuple[bool, list[StreamEvent]]:
         """Execute a batch of tool calls; pause cleanly if any call requires HITL approval."""
         events: list[StreamEvent] = []
         step = run_state.current_step
-        mw_ctx = MiddlewareContext(run_state=run_state, step=step)
+        mw_ctx = MiddlewareContext(
+            run_state=run_state,
+            step=step,
+            pii_vault=tool_context.pii_vault or PIIVault(),
+        )
 
         # 崩溃恢复去重：已经有 tool 响应的调用不再重复执行
         existing_messages = await self.storage.list_messages(run_state.session_id)
@@ -473,6 +518,7 @@ class AgentRuntime:
             if msg.role == Role.TOOL and msg.tool_call_id
         }
         completed_tool_call_ids = set(completed_tool_messages)
+        fingerprints: list[str] = list(run_state.metadata.get("tool_fingerprints", []))
 
         for idx, raw_call in enumerate(tool_calls):
             tool_call = await self.pipeline.run_before_tool(mw_ctx, raw_call)
@@ -495,8 +541,38 @@ class AgentRuntime:
                 )
                 continue
 
+            fingerprint = self._tool_fingerprint(tool_call)
+            repeats = self._count_trailing_repeats(fingerprints, fingerprint)
+            if repeats >= self.settings.max_consecutive_repeats:
+                abort_text = (
+                    f"[底座熔断] 检测到工具 '{tool_call.name}' 连续使用相同参数调用 "
+                    f"{repeats + 1} 次，本批工具调用未执行。"
+                )
+                for pending in tool_calls:
+                    if pending.id in completed_tool_call_ids:
+                        continue
+                    await self.storage.append_message(
+                        run_state.session_id,
+                        Message(
+                            role=Role.TOOL,
+                            name=pending.name,
+                            tool_call_id=pending.id,
+                            content=abort_text,
+                        ),
+                        run_id=run_state.run_id,
+                    )
+                raise LoopDetectedError(
+                    f"Tool '{tool_call.name}' repeated {repeats + 1} times consecutively"
+                )
+
+            is_allowed = self.tool_registry.is_allowed(tool_call.name, allowed_tools)
+            is_authorized = self.tool_registry.is_authorized(
+                tool_call.name, tool_context.roles
+            )
             needs_hitl = (
-                tool_call.id not in approved_tool_call_ids
+                is_allowed
+                and is_authorized
+                and tool_call.id not in approved_tool_call_ids
                 and self.tool_registry.needs_approval(
                     tool_call.name,
                     require_for_high_risk=self.settings.require_approval_for_high_risk,
@@ -531,6 +607,7 @@ class AgentRuntime:
                         data=approval.to_dict(),
                     )
                 )
+                await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
                 return True, events
 
             events.append(
@@ -550,7 +627,11 @@ class AgentRuntime:
                 kind="tool",
                 attributes={"step": step, "tool_call_id": tool_call.id},
             ) as tool_span:
-                result: ToolResult = await self.tool_executor.execute(tool_call)
+                result: ToolResult = await self.tool_executor.execute(
+                    tool_call,
+                    context=tool_context,
+                    allowed_tools=allowed_tools,
+                )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
                 tool_span.attributes.update(
                     {
@@ -574,6 +655,8 @@ class AgentRuntime:
             )
             completed_tool_call_ids.add(tool_call.id)
             completed_tool_messages[tool_call.id] = tool_msg
+            fingerprints.append(fingerprint)
+            run_state.metadata["tool_fingerprints"] = fingerprints
             events.append(
                 StreamEvent(
                     event="tool.completed",
@@ -585,7 +668,24 @@ class AgentRuntime:
 
         run_state.pending_tool_calls = []
         run_state.pending_approval_id = None
+        await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
         return False, events
+
+    @staticmethod
+    def _tool_fingerprint(tool_call: ToolCall) -> str:
+        normalized = json.dumps(tool_call.arguments, sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+        return f"{tool_call.name}:{digest}"
+
+    @staticmethod
+    def _count_trailing_repeats(fingerprints: list[str], fingerprint: str) -> int:
+        count = 0
+        for item in reversed(fingerprints):
+            if item == fingerprint:
+                count += 1
+            else:
+                break
+        return count
 
     def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
         if run_state.current_step >= self.settings.max_steps:
@@ -617,3 +717,15 @@ class AgentRuntime:
             state=run_state.to_dict(),
         )
         await self.storage.save_checkpoint(ckpt)
+
+    async def _persist_vault(self, session_id: str, vault: PIIVault) -> None:
+        await self.storage.save_session_vault(session_id, vault.to_dict())
+
+    async def preview_approval_arguments(self, approval_id: str) -> dict[str, Any]:
+        """给审批界面使用：按会话 vault 还原明文参数，但不写回状态。"""
+        approval = await self.storage.get_approval(approval_id)
+        if approval is None:
+            raise NotFoundError(f"Approval '{approval_id}' not found")
+        session = await self.storage.get_session(approval.session_id)
+        vault = PIIVault.from_dict(session.pii_vault if session else None)
+        return self.pii_sanitizer.restore_payload(approval.arguments, vault)

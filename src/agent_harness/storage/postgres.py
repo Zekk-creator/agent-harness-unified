@@ -110,15 +110,19 @@ class PostgresStorage(StorageBackend):
             await conn.execute(
                 """
                 INSERT INTO harness_sessions (
-                    session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+                    session_id, tenant_id, user_id, title, system_prompt,
+                    allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
                 """,
                 session.session_id,
                 session.tenant_id,
                 session.user_id,
                 session.title,
                 session.system_prompt,
+                json.dumps(session.allowed_tools, ensure_ascii=False),
+                json.dumps(list(session.user_roles), ensure_ascii=False),
+                json.dumps(session.pii_vault, ensure_ascii=False),
                 json.dumps(session.metadata, ensure_ascii=False),
                 session.created_at,
                 session.updated_at,
@@ -130,7 +134,8 @@ class PostgresStorage(StorageBackend):
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+                SELECT session_id, tenant_id, user_id, title, system_prompt,
+                       allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
                 FROM harness_sessions
                 WHERE session_id = $1
                 """,
@@ -153,7 +158,8 @@ class PostgresStorage(StorageBackend):
         params.append(limit)
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         sql = f"""
-            SELECT session_id, tenant_id, user_id, title, system_prompt, metadata, created_at, updated_at
+            SELECT session_id, tenant_id, user_id, title, system_prompt,
+                   allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
             FROM harness_sessions
             {where_clause}
             ORDER BY updated_at DESC
@@ -164,6 +170,23 @@ class PostgresStorage(StorageBackend):
         return [self._row_to_session(r) for r in rows]
 
     # --- Messages ---
+    async def save_session_vault(self, session_id: str, vault: dict[str, Any]) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_sessions
+                SET pii_vault = $2::jsonb, updated_at = $3
+                WHERE session_id = $1
+                RETURNING session_id
+                """,
+                session_id,
+                json.dumps(vault, ensure_ascii=False),
+                utc_now(),
+            )
+        if row is None:
+            raise NotFoundError(f"Session '{session_id}' not found")
+
     async def append_message(
         self, session_id: str, message: Message, *, run_id: str | None = None
     ) -> None:
@@ -555,13 +578,18 @@ class PostgresStorage(StorageBackend):
     # --- Row Mappers ---
     @staticmethod
     def _row_to_session(row: Any) -> Session:
+        allowed_tools = _decode_jsonb(row["allowed_tools"], None)
+        user_roles = _decode_jsonb(row["user_roles"], ["user"]) or ["user"]
         return Session(
             session_id=row["session_id"],
             tenant_id=row["tenant_id"],
             user_id=row["user_id"],
             title=row["title"],
             system_prompt=row["system_prompt"],
+            allowed_tools=allowed_tools,
+            user_roles=tuple(user_roles),
             metadata=_decode_jsonb(row["metadata"], {}),
+            pii_vault=_decode_jsonb(row["pii_vault"], {}),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

@@ -61,10 +61,12 @@ class TestContextAndMiddleware(unittest.IsolatedAsyncioTestCase):
             )
         ]
         out = await mw.before_model(ctx, msgs)
-        self.assertIn("[REDACTED_EMAIL]", out[0].content)
-        self.assertIn("[REDACTED_PHONE]", out[0].content)
+        self.assertIn("[EMAIL_1]", out[0].content)
+        self.assertIn("[PHONE_1]", out[0].content)
         self.assertIn("[REDACTED_API_KEY]", out[0].content)
         self.assertNotIn("alice@example.com", out[0].content)
+        self.assertEqual(ctx.pii_vault.forward_map["alice@example.com"], "[EMAIL_1]")
+        self.assertEqual(ctx.pii_vault.forward_map["13812345678"], "[PHONE_1]")
 
         tool_res = await mw.after_tool(
             ctx,

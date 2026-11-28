@@ -9,6 +9,7 @@ from agent_harness.core.errors import (
     ConcurrencyConflictError,
     GuardrailViolationError,
     HarnessError,
+    LoopDetectedError,
     ProviderError,
     ToolExecutionError,
 )
@@ -18,6 +19,7 @@ from agent_harness.core.middleware import (
     PIIRedactionMiddleware,
     PolicyGuardrailMiddleware,
 )
+from agent_harness.core.pii import PIISanitizer, PIIVault
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -41,7 +43,7 @@ from agent_harness.providers.openai_compat import OpenAICompatProvider
 from agent_harness.storage.base import StorageBackend
 from agent_harness.storage.memory import InMemoryStorage
 from agent_harness.storage.postgres import PostgresStorage
-from agent_harness.tools.base import ToolSpec, tool
+from agent_harness.tools.base import ToolContext, ToolSpec, tool
 from agent_harness.tools.registry import ToolRegistry
 
 __all__ = [
@@ -59,12 +61,15 @@ __all__ = [
     "HarnessError",
     "HarnessSettings",
     "InMemoryStorage",
+    "LoopDetectedError",
     "Message",
     "Middleware",
     "MockProvider",
     "ModelProvider",
     "OpenAICompatProvider",
     "PIIRedactionMiddleware",
+    "PIISanitizer",
+    "PIIVault",
     "PolicyGuardrailMiddleware",
     "PostgresStorage",
     "ProviderError",
@@ -76,6 +81,7 @@ __all__ = [
     "StorageBackend",
     "StreamEvent",
     "ToolCall",
+    "ToolContext",
     "ToolExecutionError",
     "ToolRegistry",
     "ToolResult",

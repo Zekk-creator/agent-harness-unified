@@ -200,7 +200,11 @@ class Session:
     user_id: str = "anonymous"
     title: str = ""
     system_prompt: str = "You are a reliable enterprise AI assistant."
+    allowed_tools: list[str] | None = None
+    user_roles: tuple[str, ...] = ("user",)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 会话级 PII 映射表；不放进 to_dict，避免通过 API 泄露。
+    pii_vault: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -211,6 +215,8 @@ class Session:
             "user_id": self.user_id,
             "title": self.title,
             "system_prompt": self.system_prompt,
+            "allowed_tools": self.allowed_tools,
+            "user_roles": list(self.user_roles),
             "metadata": self.metadata,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),

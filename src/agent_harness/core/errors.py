@@ -56,6 +56,12 @@ class BudgetExceededError(HarnessError):
     code = "BUDGET_EXCEEDED"
 
 
+class LoopDetectedError(HarnessError):
+    """Raised when the model repeats the same tool call with identical arguments."""
+
+    code = "LOOP_DETECTED"
+
+
 class ApprovalRequiredError(HarnessError):
     """Internal control-flow signal when a tool call requires human-in-the-loop approval."""
 

@@ -8,9 +8,12 @@ import json
 import time
 from typing import Any
 
+from pydantic import BaseModel, ValidationError
+
 from agent_harness.core.context import ContextManager
+from agent_harness.core.pii import PIISanitizer
 from agent_harness.core.types import RiskLevel, ToolCall, ToolResult
-from agent_harness.tools.base import ToolSpec
+from agent_harness.tools.base import ToolContext, ToolSpec
 
 
 class ToolRegistry:
@@ -32,8 +35,23 @@ class ToolRegistry:
     def list_specs(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
-    def to_openai_tools(self) -> list[dict[str, Any]]:
-        return [spec.to_openai_tool() for spec in self._tools.values()]
+    @staticmethod
+    def is_allowed(tool_name: str, allowed_tools: list[str] | None) -> bool:
+        """None 表示不限制（兼容旧会话）；显式列表表示最小权限白名单。"""
+        return allowed_tools is None or tool_name in allowed_tools
+
+    def is_authorized(self, tool_name: str, roles: tuple[str, ...]) -> bool:
+        spec = self._tools.get(tool_name)
+        if spec is None or not spec.required_roles:
+            return True
+        return any(role in roles for role in spec.required_roles)
+
+    def to_openai_tools(self, allowed_tools: list[str] | None = None) -> list[dict[str, Any]]:
+        return [
+            spec.to_openai_tool()
+            for name, spec in self._tools.items()
+            if self.is_allowed(name, allowed_tools)
+        ]
 
     def needs_approval(self, tool_name: str, *, require_for_high_risk: bool = True) -> bool:
         spec = self._tools.get(tool_name)
@@ -54,9 +72,11 @@ class ToolExecutor:
         registry: ToolRegistry,
         *,
         context_manager: ContextManager | None = None,
+        pii_sanitizer: PIISanitizer | None = None,
     ) -> None:
         self._registry = registry
         self._context_manager = context_manager or ContextManager()
+        self._sanitizer = pii_sanitizer or PIISanitizer()
 
     def _validate_arguments(self, spec: ToolSpec, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
@@ -67,8 +87,25 @@ class ToolExecutor:
             return f"Missing required arguments: {', '.join(missing)}"
         return None
 
-    async def execute(self, tool_call: ToolCall) -> ToolResult:
+    async def execute(
+        self,
+        tool_call: ToolCall,
+        *,
+        context: ToolContext | None = None,
+        allowed_tools: list[str] | None = None,
+    ) -> ToolResult:
         start = time.perf_counter()
+
+        if not self._registry.is_allowed(tool_call.name, allowed_tools):
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                output=f"Error: Tool '{tool_call.name}' is not allowed for this agent.",
+                ok=False,
+                error="TOOL_NOT_ALLOWED",
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            )
+
         spec = self._registry.get(tool_call.name)
         if spec is None:
             return ToolResult(
@@ -80,16 +117,50 @@ class ToolExecutor:
                 duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
 
-        validation_err = self._validate_arguments(spec, tool_call.arguments)
-        if validation_err:
+        roles = context.roles if context else ()
+        if not self._registry.is_authorized(tool_call.name, roles):
             return ToolResult(
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
-                output=f"Error: {validation_err}",
+                output=(
+                    f"Error: user lacks required role(s) {list(spec.required_roles)} "
+                    f"for tool '{tool_call.name}'."
+                ),
                 ok=False,
-                error="INVALID_ARGUMENTS",
+                error="FORBIDDEN",
                 duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
+
+        # 模型看到的是占位符；真正交给业务工具前按同一个 vault 还原。
+        # 落盘/审批仍使用 tool_call.arguments（占位符），避免明文入库。
+        arguments = tool_call.arguments
+        if context is not None and context.pii_vault is not None:
+            arguments = self._sanitizer.restore_payload(arguments, context.pii_vault)
+
+        validated_args: BaseModel | None = None
+        if spec.args_schema is not None:
+            try:
+                validated_args = spec.args_schema.model_validate(arguments)
+            except ValidationError as exc:
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    output=f"Error: invalid arguments for '{tool_call.name}': {exc}",
+                    ok=False,
+                    error="INVALID_ARGUMENTS",
+                    duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                )
+        else:
+            validation_err = self._validate_arguments(spec, arguments)
+            if validation_err:
+                return ToolResult(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    output=f"Error: {validation_err}",
+                    ok=False,
+                    error="INVALID_ARGUMENTS",
+                    duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
+                )
 
         # 只有显式声明幂等、且不是高危/审批类工具，才允许自动重试。
         # 高危写操作一旦超时或抛异常，重试可能造成重复执行（退款两次、重复改配置）。
@@ -106,7 +177,7 @@ class ToolExecutor:
             attempts = attempt + 1
             try:
                 raw_result = await asyncio.wait_for(
-                    self._invoke_handler(spec, tool_call.arguments),
+                    self._invoke_handler(spec, arguments, validated_args, context),
                     timeout=spec.timeout_seconds,
                 )
                 output_str = (
@@ -142,7 +213,18 @@ class ToolExecutor:
             attempts=attempts,
         )
 
-    async def _invoke_handler(self, spec: ToolSpec, arguments: dict[str, Any]) -> Any:
+    async def _invoke_handler(
+        self,
+        spec: ToolSpec,
+        arguments: dict[str, Any],
+        validated_args: BaseModel | None,
+        context: ToolContext | None,
+    ) -> Any:
+        if spec.args_schema is not None:
+            if inspect.iscoroutinefunction(spec.handler):
+                return await spec.handler(validated_args, context)
+            return await asyncio.to_thread(spec.handler, validated_args, context)
+
         if inspect.iscoroutinefunction(spec.handler):
             return await spec.handler(**arguments)
         return await asyncio.to_thread(spec.handler, **arguments)

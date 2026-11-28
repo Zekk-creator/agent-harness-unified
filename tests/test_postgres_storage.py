@@ -83,6 +83,9 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
         ]:
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
         self.assertIn("idx_harness_messages_session_seq_unique", sql)
+        self.assertIn("allowed_tools", sql)
+        self.assertIn("user_roles", sql)
+        self.assertIn("pii_vault", sql)
 
     async def test_postgres_storage_session_run_optimistic_lock_and_checkpoint(self) -> None:
         conn = _FakeConn()
@@ -132,7 +135,15 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
         # Test migration execution
         migrations_dir = Path(__file__).resolve().parents[1] / "migrations"
         applied = await storage.apply_migrations(migrations_dir)
-        self.assertEqual(applied, ["001_init.sql", "002_message_seq_unique.sql"])
+        self.assertEqual(
+            applied,
+            [
+                "001_init.sql",
+                "002_message_seq_unique.sql",
+                "003_session_tool_governance.sql",
+                "004_session_pii_vault.sql",
+            ],
+        )
 
 
 if __name__ == "__main__":

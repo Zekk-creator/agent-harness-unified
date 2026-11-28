@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -39,6 +40,9 @@ class StorageBackend(ABC):
     async def list_sessions(
         self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
     ) -> list[Session]: ...
+
+    @abstractmethod
+    async def save_session_vault(self, session_id: str, vault: dict[str, Any]) -> None: ...
 
     # --- Messages ---
     @abstractmethod

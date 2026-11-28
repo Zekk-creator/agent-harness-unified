@@ -56,6 +56,14 @@ class InMemoryStorage(StorageBackend):
             items.sort(key=lambda s: s.updated_at, reverse=True)
             return [copy.deepcopy(s) for s in items[:limit]]
 
+    async def save_session_vault(self, session_id: str, vault: dict[str, Any]) -> None:
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise NotFoundError(f"Session '{session_id}' not found")
+            session.pii_vault = copy.deepcopy(vault)
+            session.updated_at = utc_now()
+
     async def append_message(
         self, session_id: str, message: Message, *, run_id: str | None = None
     ) -> None:

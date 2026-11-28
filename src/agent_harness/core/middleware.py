@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_harness.core.errors import GuardrailViolationError
+from agent_harness.core.pii import PIIVault, PIISanitizer
 from agent_harness.core.types import Message, RunState, ToolCall, ToolResult
 
 logger = logging.getLogger("agent_harness.middleware")
@@ -18,6 +19,7 @@ class MiddlewareContext:
     run_state: RunState
     step: int
     metadata: dict[str, Any] = field(default_factory=dict)
+    pii_vault: PIIVault = field(default_factory=PIIVault)
 
 
 class Middleware:
@@ -43,57 +45,85 @@ class Middleware:
 
 
 class PIIRedactionMiddleware(Middleware):
-    """Redacts sensitive credentials and PII before sending to model or persisting tool outputs."""
+    """双向 PII 网关：模型侧脱敏，工具/出口侧按 vault 还原。
+
+    - 内容与 tool_call 参数在进入模型前替换为会话级占位符（[PHONE_1] 等）；
+    - 工具执行前由 ToolExecutor 按同一个 vault 还原参数；
+    - 工具输出与 assistant 输出再脱敏后落库；
+    - API key / Bearer token 属于不可还原密钥，静态打码。
+    """
 
     name = "pii_redaction"
 
-    DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+    SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
         ("api_key", re.compile(r"\b(sk-[A-Za-z0-9_-]{16,})\b"), "[REDACTED_API_KEY]"),
-        ("bearer_token", re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._\-]{20,})"), "Bearer [REDACTED_TOKEN]"),
-        ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
-        ("cn_mobile", re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)"), "[REDACTED_PHONE]"),
-        ("cn_id_card", re.compile(r"(?<!\d)([1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)"), "[REDACTED_ID_CARD]"),
+        (
+            "bearer_token",
+            re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._\-]{20,})"),
+            "Bearer [REDACTED_TOKEN]",
+        ),
     ]
 
-    def __init__(self, extra_patterns: list[tuple[str, re.Pattern[str], str]] | None = None) -> None:
-        self._patterns = list(self.DEFAULT_PATTERNS)
-        if extra_patterns:
-            self._patterns.extend(extra_patterns)
+    def __init__(self, sanitizer: PIISanitizer | None = None) -> None:
+        self._sanitizer = sanitizer or PIISanitizer()
 
-    def redact_text(self, text: str) -> str:
+    def redact_secrets(self, text: str) -> str:
         redacted = text
-        for _, pattern, replacement in self._patterns:
+        for _, pattern, replacement in self.SECRET_PATTERNS:
             redacted = pattern.sub(replacement, redacted)
         return redacted
+
+    def redact_secrets_payload(self, payload: Any) -> Any:
+        if isinstance(payload, str):
+            return self.redact_secrets(payload)
+        if isinstance(payload, dict):
+            return {key: self.redact_secrets_payload(value) for key, value in payload.items()}
+        if isinstance(payload, list):
+            return [self.redact_secrets_payload(item) for item in payload]
+        return payload
+
+    def sanitize_text(self, text: str, vault: PIIVault) -> str:
+        return self.redact_secrets(self._sanitizer.sanitize_text(text, vault))
+
+    def sanitize_message(self, ctx: MiddlewareContext, message: Message) -> Message:
+        vault = ctx.pii_vault
+        content = self.sanitize_text(message.content, vault)
+        tool_calls = [
+            ToolCall(
+                id=call.id,
+                name=call.name,
+                arguments=self.redact_secrets_payload(
+                    self._sanitizer.sanitize_payload(call.arguments, vault)
+                ),
+            )
+            for call in message.tool_calls
+        ]
+        if content == message.content and tool_calls == message.tool_calls:
+            return message
+        return Message(
+            message_id=message.message_id,
+            role=message.role,
+            content=content,
+            name=message.name,
+            tool_call_id=message.tool_call_id,
+            tool_calls=tool_calls,
+            pinned=message.pinned,
+            metadata={**message.metadata, "pii_redacted": True},
+            created_at=message.created_at,
+        )
 
     async def before_model(
         self, ctx: MiddlewareContext, messages: list[Message]
     ) -> list[Message]:
-        sanitized: list[Message] = []
-        for msg in messages:
-            new_content = self.redact_text(msg.content)
-            if new_content != msg.content:
-                sanitized.append(
-                    Message(
-                        message_id=msg.message_id,
-                        role=msg.role,
-                        content=new_content,
-                        name=msg.name,
-                        tool_call_id=msg.tool_call_id,
-                        tool_calls=msg.tool_calls,
-                        pinned=msg.pinned,
-                        metadata={**msg.metadata, "pii_redacted": True},
-                        created_at=msg.created_at,
-                    )
-                )
-            else:
-                sanitized.append(msg)
-        return sanitized
+        return [self.sanitize_message(ctx, message) for message in messages]
+
+    async def after_model(self, ctx: MiddlewareContext, message: Message) -> Message:
+        return self.sanitize_message(ctx, message)
 
     async def after_tool(
         self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
     ) -> ToolResult:
-        result.output = self.redact_text(result.output)
+        result.output = self.sanitize_text(result.output, ctx.pii_vault)
         return result
 
 

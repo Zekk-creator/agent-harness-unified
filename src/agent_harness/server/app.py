@@ -100,6 +100,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             user_id=req.user_id,
             title=req.title,
             system_prompt=req.system_prompt,
+            allowed_tools=req.allowed_tools,
+            user_roles=tuple(req.user_roles),
             metadata=req.metadata,
         )
         created = await app_container.storage.create_session(session)
@@ -199,5 +201,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             ),
         )
         return updated.to_dict()
+
+    @app.get("/v1/approvals/{approval_id}/preview")
+    async def preview_approval(approval_id: str) -> dict[str, Any]:
+        arguments = await app_container.runtime.preview_approval_arguments(approval_id)
+        return {"approval_id": approval_id, "arguments": arguments}
 
     return app

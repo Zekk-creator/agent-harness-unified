@@ -43,10 +43,20 @@ class TestFastAPIServer(unittest.TestCase):
         # 1. Create session
         sess_resp = self.client.post(
             "/v1/sessions",
-            json={"tenant_id": "t1", "user_id": "u1", "title": "API E2E"},
+            json={
+                "tenant_id": "t1",
+                "user_id": "u1",
+                "title": "API E2E",
+                "allowed_tools": ["calculator", "execute_admin_action"],
+                "user_roles": ["ops"],
+            },
         )
         self.assertEqual(sess_resp.status_code, 201)
-        session_id = sess_resp.json()["session_id"]
+        session = sess_resp.json()
+        self.assertEqual(session["allowed_tools"], ["calculator", "execute_admin_action"])
+        self.assertEqual(session["user_roles"], ["ops"])
+        self.assertNotIn("pii_vault", session)
+        session_id = session["session_id"]
 
         # 2. Stream a normal run via SSE
         self.provider.enqueue(
@@ -93,6 +103,9 @@ class TestFastAPIServer(unittest.TestCase):
         apprs = self.client.get(f"/v1/approvals?run_id={run_id}").json()["approvals"]
         self.assertEqual(len(apprs), 1)
         self.assertEqual(apprs[0]["status"], "pending")
+        preview = self.client.get(f"/v1/approvals/{apprs[0]['approval_id']}/preview")
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.json()["arguments"], apprs[0]["arguments"])
 
         resume_resp = self.client.post(
             f"/v1/runs/{run_id}/resume",

@@ -8,7 +8,7 @@ import unittest
 from pydantic import BaseModel, Field
 
 from agent_harness.core.engine import AgentRuntime
-from agent_harness.core.types import RiskLevel, RunStatus, Session, ToolCall
+from agent_harness.core.types import RunStatus, Session, ToolCall
 from agent_harness.providers.base import ModelResponse
 from agent_harness.providers.mock import MockProvider
 from agent_harness.storage.memory import InMemoryStorage

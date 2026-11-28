@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import threading
 import unittest
+from unittest.mock import patch
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import TracerProvider
@@ -112,6 +116,49 @@ class TestOTelHTTP(unittest.IsolatedAsyncioTestCase):
 class TestOTelSetup(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_setup_returns_none(self) -> None:
         self.assertIsNone(setup_otel(OTelSettings(enabled=False)))
+
+    async def test_otlp_http_export(self) -> None:
+        captured: list[tuple[str, bytes]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                captured.append((self.path, self.rfile.read(length)))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *_args) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                },
+            ):
+                provider = setup_otel(
+                    OTelSettings(
+                        enabled=True,
+                        endpoint=f"http://127.0.0.1:{server.server_port}",
+                        sample_ratio=1.0,
+                    )
+                )
+                self.assertIsNotNone(provider)
+                tracer = provider.get_tracer("otlp-test")
+                with tracer.start_as_current_span("otlp-probe"):
+                    pass
+                provider.force_flush(timeout_millis=5000)
+                provider.shutdown()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+        self.assertTrue(any(path == "/v1/traces" for path, _ in captured))
+        self.assertTrue(all(len(body) > 0 for _, body in captured))
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 83 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 84 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始

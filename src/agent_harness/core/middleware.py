@@ -8,8 +8,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_harness.core.errors import GuardrailViolationError
-from agent_harness.core.pii import PIIVault, PIISanitizer
-from agent_harness.core.types import Message, RunState, ToolCall, ToolResult
+from agent_harness.core.pii import (
+    PII_PLACEHOLDER_INSTRUCTION,
+    PIIVault,
+    PIISanitizer,
+)
+from agent_harness.core.types import Message, Role, RunState, ToolCall, ToolResult
 
 logger = logging.getLogger("agent_harness.middleware")
 
@@ -115,7 +119,18 @@ class PIIRedactionMiddleware(Middleware):
     async def before_model(
         self, ctx: MiddlewareContext, messages: list[Message]
     ) -> list[Message]:
-        return [self.sanitize_message(ctx, message) for message in messages]
+        sanitized = [self.sanitize_message(ctx, message) for message in messages]
+        if ctx.pii_vault.forward_map and not any(
+            message.role == Role.SYSTEM
+            and PII_PLACEHOLDER_INSTRUCTION in message.content
+            for message in sanitized
+        ):
+            insert_at = 1 if sanitized and sanitized[0].role == Role.SYSTEM else 0
+            sanitized.insert(
+                insert_at,
+                Message(role=Role.SYSTEM, content=PII_PLACEHOLDER_INSTRUCTION),
+            )
+        return sanitized
 
     async def after_model(self, ctx: MiddlewareContext, message: Message) -> Message:
         return self.sanitize_message(ctx, message)

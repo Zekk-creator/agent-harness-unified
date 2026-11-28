@@ -61,12 +61,14 @@ class TestContextAndMiddleware(unittest.IsolatedAsyncioTestCase):
             )
         ]
         out = await mw.before_model(ctx, msgs)
-        self.assertIn("[EMAIL_1]", out[0].content)
-        self.assertIn("[PHONE_1]", out[0].content)
-        self.assertIn("[REDACTED_API_KEY]", out[0].content)
-        self.assertNotIn("alice@example.com", out[0].content)
+        user_out = next(message for message in out if message.role == Role.USER)
+        self.assertIn("[EMAIL_1]", user_out.content)
+        self.assertIn("[PHONE_1]", user_out.content)
+        self.assertIn("[REDACTED_API_KEY]", user_out.content)
+        self.assertNotIn("alice@example.com", user_out.content)
         self.assertEqual(ctx.pii_vault.forward_map["alice@example.com"], "[EMAIL_1]")
         self.assertEqual(ctx.pii_vault.forward_map["13812345678"], "[PHONE_1]")
+        self.assertTrue(any("隐私占位符约定" in msg.content for msg in out))
 
         tool_res = await mw.after_tool(
             ctx,

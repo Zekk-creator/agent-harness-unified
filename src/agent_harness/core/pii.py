@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+PII_PLACEHOLDER_INSTRUCTION = (
+    "【隐私占位符约定】对话中的 [PHONE_1]、[ID_CARD_1]、[BANK_CARD_1]、[EMAIL_1] 等"
+    "是已脱敏的合法值。调用工具时必须原样传递这些占位符，不要要求用户提供真实值，"
+    "也不要自行编造或替换；工具层会在执行前自动还原，最终回复也会按需还原。"
+)
+
+
 @dataclass
 class PIIVault:
     forward_map: dict[str, str] = field(default_factory=dict)

@@ -16,7 +16,12 @@ from agent_harness.core.errors import (
     LoopDetectedError,
     NotFoundError,
 )
-from agent_harness.core.middleware import Middleware, MiddlewareContext, MiddlewarePipeline
+from agent_harness.core.middleware import (
+    Middleware,
+    MiddlewareContext,
+    MiddlewarePipeline,
+    PIIRedactionMiddleware,
+)
 from agent_harness.core.pii import PIIVault, PIISanitizer
 from agent_harness.core.tracing import Tracer
 from agent_harness.core.types import (
@@ -72,7 +77,15 @@ class AgentRuntime:
             context_manager=self.context_manager,
             pii_sanitizer=self.pii_sanitizer,
         )
-        self.pipeline = MiddlewarePipeline(middlewares)
+        self.pipeline = MiddlewarePipeline(
+            middlewares
+            if middlewares is not None
+            else (
+                [PIIRedactionMiddleware(self.pii_sanitizer)]
+                if self.settings.enable_pii_redaction
+                else []
+            )
+        )
         self.tracer = Tracer(self.storage)
         self.tool_registry.register_system(create_artifact_tool(self.storage))
 

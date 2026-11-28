@@ -8,7 +8,6 @@ import unittest
 from pydantic import BaseModel, Field
 
 from agent_harness.core.engine import AgentRuntime
-from agent_harness.core.middleware import PIIRedactionMiddleware
 from agent_harness.core.pii import PIIVault, PIISanitizer
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -94,7 +93,6 @@ class TestPIIEndToEnd(unittest.IsolatedAsyncioTestCase):
             provider=provider,
             storage=storage,
             tool_registry=registry,
-            middlewares=[PIIRedactionMiddleware()],
         )
 
         paused = await runtime.run_and_return(
@@ -120,7 +118,6 @@ class TestPIIEndToEnd(unittest.IsolatedAsyncioTestCase):
             provider=provider,
             storage=storage,
             tool_registry=registry,
-            middlewares=[PIIRedactionMiddleware()],
         )
         resumed = await restarted.resume_run(
             run_id=paused.run_id,

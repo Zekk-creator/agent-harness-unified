@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from agent_harness.core.api_keys import hash_api_key
 from agent_harness.core.errors import (
     ConcurrencyConflictError,
     GuardrailViolationError,
     HarnessError,
     NotFoundError,
 )
-from agent_harness.core.types import ApprovalDecision, Session
+from agent_harness.core.types import ApprovalDecision, Session, utc_now
 from agent_harness.server.deps import HarnessContainer, build_container
 from agent_harness.server.schemas import (
     CreateRunRequest,
@@ -33,7 +35,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     app_container = container or build_container()
     app.state.container = app_container
 
+    def request_principal(request: Request) -> dict[str, Any] | None:
+        return getattr(request.state, "principal", None)
+
     def request_tenant(request: Request) -> str | None:
+        principal = request_principal(request)
+        if principal:
+            return str(principal["tenant_id"])
         return request.headers.get("X-Tenant-Id")
 
     async def get_session_for_request(session_id: str, request: Request):
@@ -55,30 +63,93 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def api_key_guard(request: Request, call_next):
-        expected = app_container.settings.api_key
-        if expected and request.url.path.startswith("/v1"):
-            if request.headers.get("X-API-Key") != expected:
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "error": {
-                            "code": "UNAUTHORIZED",
-                            "message": "invalid api key",
-                            "details": {},
-                        }
-                    },
-                )
-            if request.url.path != "/v1/tools" and not request_tenant(request):
+        settings = app_container.settings
+        if not request.url.path.startswith("/v1"):
+            return await call_next(request)
+        required = settings.auth_required or bool(settings.api_key)
+        if not required:
+            return await call_next(request)
+
+        provided = request.headers.get("X-API-Key", "")
+        principal: dict[str, Any] | None = None
+
+        if provided:
+            stored = await app_container.storage.get_api_key_by_hash(
+                hash_api_key(provided)
+            )
+            if (
+                stored is not None
+                and stored.active
+                and (stored.expires_at is None or stored.expires_at > utc_now())
+            ):
+                principal = {
+                    "tenant_id": stored.tenant_id,
+                    "roles": tuple(stored.roles),
+                    "key_id": stored.key_id,
+                    "legacy": False,
+                }
+                try:
+                    await app_container.storage.touch_api_key(stored.key_id)
+                except Exception:
+                    pass
+
+        if (
+            principal is None
+            and settings.api_key
+            and provided
+            and hmac.compare_digest(provided, settings.api_key)
+        ):
+            tenant = request.headers.get("X-Tenant-Id")
+            if not tenant:
                 return JSONResponse(
                     status_code=400,
                     content={
                         "error": {
                             "code": "TENANT_REQUIRED",
-                            "message": "X-Tenant-Id header is required when API key auth is enabled",
+                            "message": "X-Tenant-Id header is required for the legacy global API key",
                             "details": {},
                         }
                     },
                 )
+            roles_header = request.headers.get("X-User-Roles")
+            roles = (
+                tuple(part.strip() for part in roles_header.split(",") if part.strip())
+                if roles_header
+                else ("user",)
+            )
+            principal = {
+                "tenant_id": tenant,
+                "roles": roles,
+                "key_id": "legacy",
+                "legacy": True,
+            }
+
+        if principal is None:
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "code": "UNAUTHORIZED",
+                        "message": "invalid api key",
+                        "details": {},
+                    }
+                },
+            )
+
+        tenant_header = request.headers.get("X-Tenant-Id")
+        if tenant_header and tenant_header != principal["tenant_id"]:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "code": "TENANT_MISMATCH",
+                        "message": "X-Tenant-Id does not match the API key tenant",
+                        "details": {},
+                    }
+                },
+            )
+
+        request.state.principal = principal
         return await call_next(request)
 
     @app.on_event("startup")
@@ -143,12 +214,17 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     # --- Sessions ---
     @app.post("/v1/sessions", status_code=201)
     async def create_session(req: CreateSessionRequest, request: Request) -> dict[str, Any]:
-        roles_header = request.headers.get("X-User-Roles")
-        user_roles = (
-            tuple(part.strip() for part in roles_header.split(",") if part.strip())
-            if roles_header
-            else tuple(req.user_roles)
-        )
+        principal = request_principal(request)
+        if principal is not None and not principal.get("legacy"):
+            # DB API Key 的角色由密钥本身决定，忽略可伪造的 X-User-Roles
+            user_roles = tuple(principal.get("roles", ()))
+        else:
+            roles_header = request.headers.get("X-User-Roles")
+            user_roles = (
+                tuple(part.strip() for part in roles_header.split(",") if part.strip())
+                if roles_header
+                else tuple(req.user_roles)
+            )
         session = Session(
             tenant_id=request_tenant(request) or req.tenant_id,
             user_id=request.headers.get("X-User-Id") or req.user_id,

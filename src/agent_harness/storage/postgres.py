@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from agent_harness.core.errors import ConcurrencyConflictError, HarnessError, NotFoundError
+from agent_harness.core.errors import (
+    ConcurrencyConflictError,
+    ConflictError,
+    HarnessError,
+    NotFoundError,
+)
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -19,6 +24,7 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     ToolCall,
+    ApiKey,
     ToolInvocation,
     TraceSpan,
     Usage,
@@ -205,6 +211,79 @@ class PostgresStorage(StorageBackend):
             )
         if row is None:
             raise NotFoundError(f"Session '{session_id}' not found")
+
+    async def create_api_key(self, api_key: ApiKey) -> ApiKey:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            try:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO harness_api_keys (
+                        key_id, tenant_id, name, key_hash, roles, active,
+                        created_at, last_used_at, expires_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)
+                    RETURNING *
+                    """,
+                    api_key.key_id,
+                    api_key.tenant_id,
+                    api_key.name,
+                    api_key.key_hash,
+                    json.dumps(list(api_key.roles)),
+                    api_key.active,
+                    api_key.created_at,
+                    api_key.last_used_at,
+                    api_key.expires_at,
+                )
+            except Exception as exc:
+                import asyncpg
+
+                if isinstance(exc, asyncpg.UniqueViolationError):
+                    raise ConflictError(
+                        "API key already exists", code="API_KEY_EXISTS"
+                    ) from exc
+                raise
+        return self._row_to_api_key(row)
+
+    async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM harness_api_keys WHERE key_hash = $1", key_hash
+            )
+        return self._row_to_api_key(row) if row is not None else None
+
+    async def list_api_keys(self, tenant_id: str | None = None) -> list[ApiKey]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            if tenant_id is None:
+                rows = await conn.fetch(
+                    "SELECT * FROM harness_api_keys ORDER BY created_at DESC"
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT * FROM harness_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC",
+                    tenant_id,
+                )
+        return [self._row_to_api_key(row) for row in rows]
+
+    async def revoke_api_key(self, key_id: str) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            updated = await conn.fetchval(
+                "UPDATE harness_api_keys SET active = FALSE WHERE key_id = $1 RETURNING key_id",
+                key_id,
+            )
+        if updated is None:
+            raise NotFoundError(f"API key '{key_id}' not found")
+
+    async def touch_api_key(self, key_id: str) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE harness_api_keys SET last_used_at = NOW() WHERE key_id = $1",
+                key_id,
+            )
 
     async def begin_tool_invocation(
         self, invocation: ToolInvocation
@@ -794,6 +873,20 @@ class PostgresStorage(StorageBackend):
             review_comment=row["review_comment"],
             created_at=row["created_at"],
             decided_at=row["decided_at"],
+        )
+
+    @staticmethod
+    def _row_to_api_key(row: Any) -> ApiKey:
+        return ApiKey(
+            key_id=row["key_id"],
+            tenant_id=row["tenant_id"],
+            name=row["name"],
+            key_hash=row["key_hash"],
+            roles=tuple(_decode_jsonb(row["roles"], ["user"])),
+            active=bool(row["active"]),
+            created_at=row["created_at"],
+            last_used_at=row["last_used_at"],
+            expires_at=row["expires_at"],
         )
 
     @staticmethod

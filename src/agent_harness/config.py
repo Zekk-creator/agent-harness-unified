@@ -82,6 +82,7 @@ class HarnessSettings:
     host: str = "0.0.0.0"
     port: int = 8000
     api_key: str = ""
+    auth_required: bool = False
     provider: str = "openai_compat"
     storage_backend: str = "postgres"
     openai: OpenAICompatSettings = field(default_factory=OpenAICompatSettings)
@@ -100,6 +101,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         host=os.getenv("HARNESS_HOST", "0.0.0.0"),
         port=_env_int("HARNESS_PORT", 8000),
         api_key=os.getenv("HARNESS_API_KEY", ""),
+        auth_required=_env_bool("HARNESS_AUTH_REQUIRED", False),
         provider=os.getenv("HARNESS_PROVIDER", "openai_compat").strip().lower(),
         storage_backend=os.getenv("HARNESS_STORAGE_BACKEND", "postgres").strip().lower(),
         openai=OpenAICompatSettings(

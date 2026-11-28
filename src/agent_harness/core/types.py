@@ -224,6 +224,33 @@ class Session:
 
 
 @dataclass
+class ApiKey:
+    """按租户签发的 API Key；数据库只存 hash，明文只在创建时返回一次。"""
+
+    tenant_id: str
+    name: str
+    key_hash: str
+    roles: tuple[str, ...] = ("user",)
+    active: bool = True
+    key_id: str = field(default_factory=lambda: new_id("key"))
+    created_at: datetime = field(default_factory=utc_now)
+    last_used_at: datetime | None = None
+    expires_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key_id": self.key_id,
+            "tenant_id": self.tenant_id,
+            "name": self.name,
+            "roles": list(self.roles),
+            "active": self.active,
+            "created_at": self.created_at.isoformat(),
+            "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+        }
+
+
+@dataclass
 class ToolInvocation:
     """高危工具执行流水：用于崩溃恢复时的防重复执行与幂等键传递。"""
 

@@ -12,7 +12,8 @@ from rich.console import Console
 from rich.table import Table
 
 from agent_harness.config import load_settings
-from agent_harness.core.types import Session
+from agent_harness.core.api_keys import generate_api_key, hash_api_key
+from agent_harness.core.types import ApiKey, Session
 from agent_harness.server.app import create_app
 from agent_harness.server.deps import build_container
 from agent_harness.storage.postgres import PostgresStorage
@@ -75,6 +76,91 @@ def migrate(migrations_dir: str) -> None:
 
     applied = asyncio.run(_run())
     console.print(f"[bold green]Applied migrations:[/] {', '.join(applied) or 'none'}")
+
+
+@cli.command("create-api-key")
+@click.option("--tenant", required=True, help="Tenant id this key belongs to.")
+@click.option("--name", default="default", show_default=True, help="Human-readable key name.")
+@click.option("--roles", default="user", show_default=True, help="Comma-separated roles.")
+def create_api_key_command(tenant: str, name: str, roles: str) -> None:
+    """Create a per-tenant API key. The plaintext key is shown only once."""
+    settings = load_settings()
+    raw_key = generate_api_key(tenant)
+    roles_tuple = tuple(part.strip() for part in roles.split(",") if part.strip())
+    api_key = ApiKey(
+        tenant_id=tenant,
+        name=name,
+        key_hash=hash_api_key(raw_key),
+        roles=roles_tuple or ("user",),
+    )
+
+    async def _run() -> None:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            await storage.create_api_key(api_key)
+        finally:
+            await storage.close()
+
+    asyncio.run(_run())
+    console.print(f"[bold green]Created API key[/] key_id={api_key.key_id} tenant={tenant}")
+    console.print("[bold yellow]Plaintext (shown only once):[/]")
+    console.print(raw_key)
+
+
+@cli.command("list-api-keys")
+@click.option("--tenant", default=None, help="Filter by tenant id.")
+def list_api_keys_command(tenant: str | None) -> None:
+    """List per-tenant API keys (hashes are never printed)."""
+    settings = load_settings()
+
+    async def _run() -> list[ApiKey]:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            return await storage.list_api_keys(tenant)
+        finally:
+            await storage.close()
+
+    keys = asyncio.run(_run())
+    table = Table(title="API Keys")
+    for column in ("Key ID", "Tenant", "Name", "Roles", "Active", "Created", "Last Used"):
+        table.add_column(column)
+    for key in keys:
+        table.add_row(
+            key.key_id,
+            key.tenant_id,
+            key.name,
+            ",".join(key.roles),
+            str(key.active),
+            key.created_at.isoformat(),
+            key.last_used_at.isoformat() if key.last_used_at else "-",
+        )
+    console.print(table)
+
+
+@cli.command("revoke-api-key")
+@click.argument("key_id")
+def revoke_api_key_command(key_id: str) -> None:
+    """Revoke a per-tenant API key by key id."""
+    settings = load_settings()
+
+    async def _run() -> None:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            await storage.revoke_api_key(key_id)
+        finally:
+            await storage.close()
+
+    asyncio.run(_run())
+    console.print(f"[bold green]Revoked API key:[/] {key_id}")
 
 
 @cli.command()

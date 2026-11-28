@@ -33,7 +33,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -49,7 +49,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 42 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 45 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -102,7 +102,8 @@ HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
 | `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
-| `HARNESS_API_KEY` | 空 | 非空时启用 API Key 鉴权，并要求租户头 |
+| `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key） |
+| `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
 
 ## HTTP & SSE
@@ -151,22 +152,37 @@ curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
 
 ## 认证与租户隔离
 
-配置 `HARNESS_API_KEY` 后，所有 `/v1` 请求都需要：
+推荐启用 **按租户签发的 DB API Key**：
 
-```text
-X-API-Key: <HARNESS_API_KEY>
-X-Tenant-Id: <tenant>
+```env
+HARNESS_AUTH_REQUIRED=true
 ```
 
-- 缺少/错误 API Key → `401`；
-- 有 Key 但缺少 `X-Tenant-Id` → `400 TENANT_REQUIRED`；
+创建密钥（明文只显示一次，数据库只存 SHA-256）：
+
+```bash
+harness create-api-key --tenant acme --name ci --roles ops,admin
+harness list-api-keys --tenant acme
+harness revoke-api-key key_xxx
+```
+
+请求只带一个头即可，租户由密钥决定：
+
+```text
+X-API-Key: hk_acme_xxx
+```
+
+- 缺少/错误/已撤销/已过期 Key → `401`；
+- DB Key 的角色绑定在密钥上，忽略可伪造的 `X-User-Roles`；
+- 可选的 `X-Tenant-Id` 必须与 Key 的租户一致，否则 `403 TENANT_MISMATCH`；
 - 跨租户访问 session/run/approval（包括 preview/decide）→ `404`，不泄露资源是否存在；
-- 创建会话时 `X-Tenant-Id` / `X-User-Id` / `X-User-Roles` 覆盖请求体字段。
+- `/healthz`、`/readyz` 保持公开。
 
-`/healthz`、`/readyz` 保持公开。未配置 `HARNESS_API_KEY` 时行为与之前一致（适合本地/内网）。
+兼容旧模式：`HARNESS_API_KEY` 非空时仍接受 **全局 Key + `X-Tenant-Id`**，
+此时租户/角色头由调用方声明，适合内网单租户；新部署建议用 DB Key。
 
-> 这是轻量网关级隔离：API Key 是全局共享的，租户/角色头由调用方声明。
-> 面向公网或多方租户时，应在外层接 JWT/OIDC 或按租户签发独立密钥。
+> DB Key 解决“全局 Key + 自声明租户”的越权问题，但仍是 API Key 而不是用户级身份。
+> 面向公网/多用户时，建议在外层接 JWT/OIDC，并把用户身份映射到 `X-User-Id`。
 
 ## 工具写法
 
@@ -221,14 +237,14 @@ uv run ruff check src tests
 ## 数据表
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
-`harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`。
+`harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`。
 
 ## 已知边界
 
 - `HARNESS_SECRET_KEY` 为空时 `pii_vault` 仍以明文落库；生产必须设置高熵密钥
   （例如 `openssl rand -hex 32`），并妥善轮换。
-- API 层支持可选的 `HARNESS_API_KEY` + `X-Tenant-Id` 隔离；但 Key 是全局共享的，
-  租户/角色头由调用方声明，不是完整身份认证。存储层查询仍按 ID，需要调用方始终走 API 层。
+- API 层支持 per-tenant DB API Key（推荐）和 legacy 全局 Key；DB Key 的租户/角色由密钥绑定。
+  legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
 - 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
 - 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。

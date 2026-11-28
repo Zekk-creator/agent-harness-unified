@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from agent_harness.core.types import (
+    ApiKey,
     ApprovalDecision,
     ApprovalRequest,
     Checkpoint,
@@ -97,6 +98,22 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+
+    # --- Per-tenant API keys ---
+    @abstractmethod
+    async def create_api_key(self, api_key: ApiKey) -> ApiKey: ...
+
+    @abstractmethod
+    async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None: ...
+
+    @abstractmethod
+    async def list_api_keys(self, tenant_id: str | None = None) -> list[ApiKey]: ...
+
+    @abstractmethod
+    async def revoke_api_key(self, key_id: str) -> None: ...
+
+    @abstractmethod
+    async def touch_api_key(self, key_id: str) -> None: ...
 
     # --- High-risk tool invocations ---
     @abstractmethod

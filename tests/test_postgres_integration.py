@@ -14,8 +14,10 @@ from pathlib import Path
 
 import asyncpg
 
+from agent_harness.core.api_keys import generate_api_key, hash_api_key
 from agent_harness.core.errors import ConcurrencyConflictError
 from agent_harness.core.types import (
+    ApiKey,
     Message,
     Role,
     RunState,
@@ -140,6 +142,25 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(finished)
         self.assertEqual(finished.status, "succeeded")
         self.assertEqual(finished.output, "output")
+
+        raw_key = generate_api_key("acme")
+        api_key = ApiKey(
+            tenant_id="acme",
+            name="pg-key",
+            key_hash=hash_api_key(raw_key),
+            roles=("ops",),
+        )
+        created = await self.storage.create_api_key(api_key)
+        self.assertEqual(created.key_id, api_key.key_id)
+        found = await self.storage.get_api_key_by_hash(hash_api_key(raw_key))
+        self.assertIsNotNone(found)
+        self.assertEqual(found.roles, ("ops",))
+        await self.storage.touch_api_key(api_key.key_id)
+        touched = await self.storage.get_api_key_by_hash(hash_api_key(raw_key))
+        self.assertIsNotNone(touched.last_used_at)
+        await self.storage.revoke_api_key(api_key.key_id)
+        revoked = await self.storage.get_api_key_by_hash(hash_api_key(raw_key))
+        self.assertFalse(revoked.active)
 
 
 if __name__ == "__main__":

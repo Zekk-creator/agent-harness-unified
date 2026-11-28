@@ -83,6 +83,12 @@ class ConcurrencyConflictError(HarnessError):
     code = "CONCURRENCY_CONFLICT"
 
 
+class ConflictError(HarnessError):
+    """Raised when a unique resource already exists."""
+
+    code = "CONFLICT"
+
+
 class NotFoundError(HarnessError):
     """Raised when a session, run, checkpoint, or approval record does not exist."""
 

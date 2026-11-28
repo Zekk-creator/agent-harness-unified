@@ -6,7 +6,11 @@ import asyncio
 import copy
 from typing import Any
 
-from agent_harness.core.errors import ConcurrencyConflictError, NotFoundError
+from agent_harness.core.errors import (
+    ConcurrencyConflictError,
+    ConflictError,
+    NotFoundError,
+)
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -15,6 +19,7 @@ from agent_harness.core.types import (
     Message,
     RunState,
     Session,
+    ApiKey,
     ToolInvocation,
     TraceSpan,
     new_id,
@@ -36,6 +41,7 @@ class InMemoryStorage(StorageBackend):
         self._spans: dict[str, list[TraceSpan]] = {}
         self._artifacts: dict[tuple[str, str], str] = {}
         self._invocations: dict[tuple[str, str], ToolInvocation] = {}
+        self._api_keys: dict[str, ApiKey] = {}
 
     async def create_session(self, session: Session) -> Session:
         async with self._lock:
@@ -76,6 +82,42 @@ class InMemoryStorage(StorageBackend):
                 raise NotFoundError(f"Session '{session_id}' not found")
             session.metadata = copy.deepcopy(metadata)
             session.updated_at = utc_now()
+
+    async def create_api_key(self, api_key: ApiKey) -> ApiKey:
+        async with self._lock:
+            if any(item.key_hash == api_key.key_hash for item in self._api_keys.values()):
+                raise ConflictError("API key already exists", code="API_KEY_EXISTS")
+            self._api_keys[api_key.key_id] = copy.deepcopy(api_key)
+            return copy.deepcopy(api_key)
+
+    async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None:
+        async with self._lock:
+            for item in self._api_keys.values():
+                if item.key_hash == key_hash:
+                    return copy.deepcopy(item)
+        return None
+
+    async def list_api_keys(self, tenant_id: str | None = None) -> list[ApiKey]:
+        async with self._lock:
+            items = [
+                copy.deepcopy(item)
+                for item in self._api_keys.values()
+                if tenant_id is None or item.tenant_id == tenant_id
+            ]
+        return sorted(items, key=lambda item: item.created_at, reverse=True)
+
+    async def revoke_api_key(self, key_id: str) -> None:
+        async with self._lock:
+            existing = self._api_keys.get(key_id)
+            if existing is None:
+                raise NotFoundError(f"API key '{key_id}' not found")
+            existing.active = False
+
+    async def touch_api_key(self, key_id: str) -> None:
+        async with self._lock:
+            existing = self._api_keys.get(key_id)
+            if existing is not None:
+                existing.last_used_at = utc_now()
 
     async def begin_tool_invocation(
         self, invocation: ToolInvocation

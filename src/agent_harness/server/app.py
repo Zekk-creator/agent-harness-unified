@@ -33,6 +33,54 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     app_container = container or build_container()
     app.state.container = app_container
 
+    def request_tenant(request: Request) -> str | None:
+        return request.headers.get("X-Tenant-Id")
+
+    async def get_session_for_request(session_id: str, request: Request):
+        session = await app_container.storage.get_session(session_id)
+        if session is None:
+            raise NotFoundError(f"Session '{session_id}' not found")
+        tenant = request_tenant(request)
+        if tenant and session.tenant_id != tenant:
+            # 不区分“不存在”和“无权限”，避免租户探测
+            raise NotFoundError(f"Session '{session_id}' not found")
+        return session
+
+    async def get_run_for_request(run_id: str, request: Request):
+        run_state = await app_container.storage.get_run(run_id)
+        if run_state is None:
+            raise NotFoundError(f"Run '{run_id}' not found")
+        await get_session_for_request(run_state.session_id, request)
+        return run_state
+
+    @app.middleware("http")
+    async def api_key_guard(request: Request, call_next):
+        expected = app_container.settings.api_key
+        if expected and request.url.path.startswith("/v1"):
+            if request.headers.get("X-API-Key") != expected:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "code": "UNAUTHORIZED",
+                            "message": "invalid api key",
+                            "details": {},
+                        }
+                    },
+                )
+            if request.url.path != "/v1/tools" and not request_tenant(request):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "TENANT_REQUIRED",
+                            "message": "X-Tenant-Id header is required when API key auth is enabled",
+                            "details": {},
+                        }
+                    },
+                )
+        return await call_next(request)
+
     @app.on_event("startup")
     async def _startup() -> None:
         await app_container.startup()
@@ -94,14 +142,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     # --- Sessions ---
     @app.post("/v1/sessions", status_code=201)
-    async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
+    async def create_session(req: CreateSessionRequest, request: Request) -> dict[str, Any]:
+        roles_header = request.headers.get("X-User-Roles")
+        user_roles = (
+            tuple(part.strip() for part in roles_header.split(",") if part.strip())
+            if roles_header
+            else tuple(req.user_roles)
+        )
         session = Session(
-            tenant_id=req.tenant_id,
-            user_id=req.user_id,
+            tenant_id=request_tenant(request) or req.tenant_id,
+            user_id=request.headers.get("X-User-Id") or req.user_id,
             title=req.title,
             system_prompt=req.system_prompt,
             allowed_tools=req.allowed_tools,
-            user_roles=tuple(req.user_roles),
+            user_roles=user_roles,
             metadata=req.metadata,
         )
         created = await app_container.storage.create_session(session)
@@ -109,24 +163,28 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.get("/v1/sessions")
     async def list_sessions(
-        tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
+        request: Request,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        limit: int = 50,
     ) -> dict[str, Any]:
         sessions = await app_container.storage.list_sessions(
-            tenant_id=tenant_id, user_id=user_id, limit=limit
+            tenant_id=request_tenant(request) or tenant_id,
+            user_id=user_id,
+            limit=limit,
         )
         return {"sessions": [s.to_dict() for s in sessions]}
 
     @app.get("/v1/sessions/{session_id}")
-    async def get_session(session_id: str) -> dict[str, Any]:
-        session = await app_container.storage.get_session(session_id)
-        if session is None:
-            raise NotFoundError(f"Session '{session_id}' not found")
+    async def get_session(session_id: str, request: Request) -> dict[str, Any]:
+        session = await get_session_for_request(session_id, request)
         messages = await app_container.storage.list_messages(session_id)
         return {**session.to_dict(), "messages": [m.to_dict() for m in messages]}
 
     # --- Runs ---
     @app.post("/v1/runs")
-    async def create_run(req: CreateRunRequest) -> dict[str, Any]:
+    async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
+        await get_session_for_request(req.session_id, request)
         run_state = await app_container.runtime.run_and_return(
             session_id=req.session_id,
             user_input=req.input,
@@ -137,7 +195,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return run_state.to_dict()
 
     @app.post("/v1/runs/stream")
-    async def stream_run(req: CreateRunRequest) -> StreamingResponse:
+    async def stream_run(req: CreateRunRequest, request: Request) -> StreamingResponse:
+        await get_session_for_request(req.session_id, request)
+
         async def event_generator() -> AsyncIterator[str]:
             async for event in app_container.runtime.stream_run(
                 session_id=req.session_id,
@@ -151,14 +211,15 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 
     @app.get("/v1/runs/{run_id}")
-    async def get_run(run_id: str) -> dict[str, Any]:
-        run_state = await app_container.storage.get_run(run_id)
-        if run_state is None:
-            raise NotFoundError(f"Run '{run_id}' not found")
+    async def get_run(run_id: str, request: Request) -> dict[str, Any]:
+        run_state = await get_run_for_request(run_id, request)
         return run_state.to_dict()
 
     @app.post("/v1/runs/{run_id}/resume")
-    async def resume_run(run_id: str, req: ResumeRunRequest) -> dict[str, Any]:
+    async def resume_run(
+        run_id: str, req: ResumeRunRequest, request: Request
+    ) -> dict[str, Any]:
+        await get_run_for_request(run_id, request)
         decision = (
             ApprovalDecision(
                 approved=req.approved, reviewer=req.reviewer, comment=req.comment
@@ -175,23 +236,45 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return run_state.to_dict()
 
     @app.get("/v1/runs/{run_id}/checkpoints")
-    async def list_checkpoints(run_id: str) -> dict[str, Any]:
+    async def list_checkpoints(run_id: str, request: Request) -> dict[str, Any]:
+        await get_run_for_request(run_id, request)
         ckpts = await app_container.storage.list_checkpoints(run_id)
         return {"run_id": run_id, "checkpoints": [c.to_dict() for c in ckpts]}
 
     @app.get("/v1/runs/{run_id}/traces")
-    async def list_traces(run_id: str) -> dict[str, Any]:
+    async def list_traces(run_id: str, request: Request) -> dict[str, Any]:
+        await get_run_for_request(run_id, request)
         spans = await app_container.storage.list_trace_spans(run_id)
         return {"run_id": run_id, "spans": [s.to_dict() for s in spans]}
 
     # --- Approvals (HITL) ---
     @app.get("/v1/approvals")
-    async def list_approvals(run_id: str | None = None) -> dict[str, Any]:
+    async def list_approvals(
+        request: Request, run_id: str | None = None
+    ) -> dict[str, Any]:
+        if run_id is not None:
+            await get_run_for_request(run_id, request)
         items = await app_container.storage.list_approvals(run_id=run_id)
+        tenant = request_tenant(request)
+        if tenant:
+            filtered = []
+            for item in items:
+                try:
+                    await get_run_for_request(item.run_id, request)
+                except NotFoundError:
+                    continue
+                filtered.append(item)
+            items = filtered
         return {"approvals": [a.to_dict() for a in items]}
 
     @app.post("/v1/approvals/{approval_id}/decide")
-    async def decide_approval(approval_id: str, req: DecideApprovalRequest) -> dict[str, Any]:
+    async def decide_approval(
+        approval_id: str, req: DecideApprovalRequest, request: Request
+    ) -> dict[str, Any]:
+        approval = await app_container.storage.get_approval(approval_id)
+        if approval is None:
+            raise NotFoundError(f"Approval '{approval_id}' not found")
+        await get_run_for_request(approval.run_id, request)
         updated = await app_container.storage.decide_approval(
             approval_id,
             ApprovalDecision(
@@ -203,7 +286,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return updated.to_dict()
 
     @app.get("/v1/approvals/{approval_id}/preview")
-    async def preview_approval(approval_id: str) -> dict[str, Any]:
+    async def preview_approval(approval_id: str, request: Request) -> dict[str, Any]:
+        approval = await app_container.storage.get_approval(approval_id)
+        if approval is None:
+            raise NotFoundError(f"Approval '{approval_id}' not found")
+        await get_run_for_request(approval.run_id, request)
         arguments = await app_container.runtime.preview_approval_arguments(approval_id)
         return {"approval_id": approval_id, "arguments": arguments}
 

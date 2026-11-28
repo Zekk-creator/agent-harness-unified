@@ -44,7 +44,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 34 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 37 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -89,6 +89,7 @@ HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
 | `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
+| `HARNESS_API_KEY` | 空 | 非空时启用 API Key 鉴权，并要求租户头 |
 
 ## HTTP & SSE
 
@@ -133,6 +134,25 @@ curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
 ```
 
 其它：`GET /v1/runs/{run_id}/checkpoints`、`GET /v1/runs/{run_id}/traces`、`GET /v1/tools`。
+
+## 认证与租户隔离
+
+配置 `HARNESS_API_KEY` 后，所有 `/v1` 请求都需要：
+
+```text
+X-API-Key: <HARNESS_API_KEY>
+X-Tenant-Id: <tenant>
+```
+
+- 缺少/错误 API Key → `401`；
+- 有 Key 但缺少 `X-Tenant-Id` → `400 TENANT_REQUIRED`；
+- 跨租户访问 session/run/approval（包括 preview/decide）→ `404`，不泄露资源是否存在；
+- 创建会话时 `X-Tenant-Id` / `X-User-Id` / `X-User-Roles` 覆盖请求体字段。
+
+`/healthz`、`/readyz` 保持公开。未配置 `HARNESS_API_KEY` 时行为与之前一致（适合本地/内网）。
+
+> 这是轻量网关级隔离：API Key 是全局共享的，租户/角色头由调用方声明。
+> 面向公网或多方租户时，应在外层接 JWT/OIDC 或按租户签发独立密钥。
 
 ## 工具写法
 
@@ -193,7 +213,8 @@ uv run ruff check src tests
 - `pii_vault` 当前是明文 JSONB 落库；生产应做 KMS/信封加密或独立密钥存储。
 - `final_output` 是对外交付结果，按设计保存还原后的明文；若要求库中零明文，需要改为
   “库里存占位符、API 出口再还原”。
-- API 层尚未内置鉴权与租户过滤；对外暴露前需要网关或中间件补齐。
+- API 层支持可选的 `HARNESS_API_KEY` + `X-Tenant-Id` 隔离；但 Key 是全局共享的，
+  租户/角色头由调用方声明，不是完整身份认证。存储层查询仍按 ID，需要调用方始终走 API 层。
 - 高危工具仍是 at-least-once：工具已产生副作用但 tool 消息未落库时，重试可能重复执行；
   业务工具应使用幂等键。
 - 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。

@@ -22,8 +22,9 @@
   与升级标记；`approver`/`admin` 角色可跨用户处理审批。
 - **密钥轮换**：vault 密文带 `__key_id__`，支持 active/previous keyring 与
   `harness rotate-vault-key` 重加密；KMS 可通过通用 HTTP provider 接入。
-- **OTel/告警**：可选 OTLP tracing（HTTP/run/LLM/tool span、traceparent 传播）；
-  附 Prometheus + Alertmanager + Jaeger 的 compose 观测栈与核心告警规则。
+- **OTel/告警**：可选 OTLP tracing（HTTP/run/LLM/tool span、traceparent 传播、
+  httpx/LLM 出站调用）；附 Prometheus + Alertmanager + Grafana + Jaeger 的
+  compose 观测栈、dashboard 与核心告警规则。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -66,7 +67,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 84 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 85 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -266,12 +267,14 @@ docker compose -f docker-compose.yml -f docker-compose.observability.yml up --bu
 | 组件 | 地址 |
 | :--- | :--- |
 | Jaeger UI | http://localhost:16686 |
-| Prometheus | http://localhost:9090 |
+| Prometheus | http://localhost:9090（可用 `PROMETHEUS_PORT` 覆盖） |
 | Alertmanager | http://localhost:9093 |
 | Alert webhook sink | http://localhost:9099/alerts |
+| Grafana | http://localhost:3000（`GRAFANA_PORT` / `GRAFANA_ADMIN_PASSWORD` 可覆盖） |
 
 - OTel span 名称：`agent.run`、`llm.step.*`、`tool.*`、`METHOD /path`；
-- 传入的 `traceparent` 会被提取，HTTP → run → LLM/tool 形成一条 trace；
+- 传入的 `traceparent` 会被提取，HTTP → run → LLM/tool → 出站 httpx 形成一条 trace；
+- Grafana 自动 provisioning `deploy/grafana/dashboards/harness-overview.json`；
 - Prometheus 抓取 `harness-api:8000/metrics`，规则见
   `deploy/prometheus/alert-rules.yml`：
   run 失败率、run P95 延迟、HTTP 5xx、配额拒绝突增；

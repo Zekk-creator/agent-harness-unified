@@ -468,9 +468,10 @@ class PostgresStorage(StorageBackend):
                 INSERT INTO harness_runs (
                     run_id, session_id, status, model, current_step, version,
                     input_text, final_output, error_code, error_message,
-                    usage_json, metadata, started_at, updated_at, completed_at
+                    usage_json, metadata, started_at, updated_at, completed_at,
+                    cancel_requested, cancelled_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $17)
                 """,
                 run.run_id,
                 run.session_id,
@@ -487,6 +488,8 @@ class PostgresStorage(StorageBackend):
                 run.started_at,
                 run.updated_at,
                 run.completed_at,
+                run.cancel_requested,
+                run.cancelled_at,
             )
         return run
 
@@ -513,8 +516,10 @@ class PostgresStorage(StorageBackend):
                         usage_json = $8::jsonb,
                         metadata = $9::jsonb,
                         updated_at = $10,
-                        completed_at = $11
-                    WHERE run_id = $1 AND version = $12
+                        completed_at = $11,
+                        cancel_requested = $12,
+                        cancelled_at = $13
+                    WHERE run_id = $1 AND version = $14
                     RETURNING version
                     """,
                     run.run_id,
@@ -528,6 +533,8 @@ class PostgresStorage(StorageBackend):
                     json.dumps(run_meta, ensure_ascii=False),
                     now,
                     run.completed_at,
+                    run.cancel_requested,
+                    run.cancelled_at,
                     expected_version,
                 )
                 if row is None:
@@ -549,7 +556,9 @@ class PostgresStorage(StorageBackend):
                         usage_json = $8::jsonb,
                         metadata = $9::jsonb,
                         updated_at = $10,
-                        completed_at = $11
+                        completed_at = $11,
+                        cancel_requested = $12,
+                        cancelled_at = $13
                     WHERE run_id = $1
                     RETURNING version
                     """,
@@ -564,6 +573,8 @@ class PostgresStorage(StorageBackend):
                     json.dumps(run_meta, ensure_ascii=False),
                     now,
                     run.completed_at,
+                    run.cancel_requested,
+                    run.cancelled_at,
                 )
                 if row is None:
                     raise NotFoundError(f"Run '{run.run_id}' not found")
@@ -578,13 +589,41 @@ class PostgresStorage(StorageBackend):
                 """
                 SELECT run_id, session_id, status, model, current_step, version,
                        input_text, final_output, error_code, error_message,
-                       usage_json, metadata, started_at, updated_at, completed_at
+                       usage_json, metadata, started_at, updated_at, completed_at,
+                       cancel_requested, cancelled_at
                 FROM harness_runs
                 WHERE run_id = $1
                 """,
                 run_id,
             )
         return self._row_to_run(row) if row else None
+
+    async def request_run_cancel(self, run_id: str) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE harness_runs
+                SET cancel_requested = TRUE, updated_at = NOW()
+                WHERE run_id = $1
+                  AND status IN ('pending', 'running', 'waiting_approval')
+                RETURNING run_id
+                """,
+                run_id,
+            )
+        return updated is not None
+
+    async def cancel_pending_approvals(self, run_id: str) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE harness_approvals
+                SET status = 'cancelled', updated_at = NOW()
+                WHERE run_id = $1 AND status = 'pending'
+                """,
+                run_id,
+            )
 
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
         pool = self._require_pool()
@@ -842,6 +881,8 @@ class PostgresStorage(StorageBackend):
             started_at=row["started_at"],
             updated_at=row["updated_at"],
             completed_at=row["completed_at"],
+            cancel_requested=bool(row["cancel_requested"]),
+            cancelled_at=row["cancelled_at"],
         )
 
     @staticmethod

@@ -99,6 +99,13 @@ class StorageBackend(ABC):
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
 
+    # --- Run cancellation ---
+    @abstractmethod
+    async def request_run_cancel(self, run_id: str) -> bool: ...
+
+    @abstractmethod
+    async def cancel_pending_approvals(self, run_id: str) -> None: ...
+
     # --- Per-tenant API keys ---
     @abstractmethod
     async def create_api_key(self, api_key: ApiKey) -> ApiKey: ...

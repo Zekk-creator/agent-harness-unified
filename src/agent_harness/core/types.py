@@ -49,6 +49,7 @@ class ApprovalStatus(str, Enum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -338,6 +339,8 @@ class RunState:
     usage: Usage = field(default_factory=Usage)
     pending_tool_calls: list[ToolCall] = field(default_factory=list)
     pending_approval_id: str | None = None
+    cancel_requested: bool = False
+    cancelled_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
@@ -358,6 +361,8 @@ class RunState:
             "usage": self.usage.to_dict(),
             "pending_tool_calls": [tc.to_dict() for tc in self.pending_tool_calls],
             "pending_approval_id": self.pending_approval_id,
+            "cancel_requested": self.cancel_requested,
+            "cancelled_at": self.cancelled_at.isoformat() if self.cancelled_at else None,
             "metadata": self.metadata,
             "started_at": self.started_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),

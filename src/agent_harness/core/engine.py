@@ -17,6 +17,7 @@ from agent_harness.core.errors import (
     HarnessError,
     LoopDetectedError,
     NotFoundError,
+    RunCancelledError,
 )
 from agent_harness.core.middleware import (
     Middleware,
@@ -223,6 +224,11 @@ class AgentRuntime:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
         vault = self._load_vault(session)
 
+        if run_state.cancel_requested or run_state.status == RunStatus.CANCELLED:
+            raise HarnessError(
+                f"Run '{run_id}' has been cancelled",
+                code="RUN_CANCELLED",
+            )
         if run_state.status != RunStatus.WAITING_APPROVAL:
             raise HarnessError(
                 f"Run '{run_id}' is in status '{run_state.status.value}' and cannot be resumed",
@@ -419,6 +425,8 @@ class AgentRuntime:
 
                 # 2. Main ReAct / Tool-Use Loop
                 while True:
+                    if await self._is_cancel_requested(run_state):
+                        raise RunCancelledError("Run cancelled by operator")
                     self._check_budgets(run_state, loop_start)
                     run_state.current_step += 1
                     step = run_state.current_step
@@ -491,6 +499,9 @@ class AgentRuntime:
                             }
                         )
 
+                    if await self._is_cancel_requested(run_state):
+                        raise RunCancelledError("Run cancelled after model response")
+
                     assistant_msg = Message(
                         role=Role.ASSISTANT,
                         content="".join(content_parts),
@@ -549,6 +560,22 @@ class AgentRuntime:
                     )
                     await self._save_checkpoint(run_state)
 
+        except RunCancelledError as exc:
+            await self._persist_vault(run_state.session_id, vault)
+            run_state.status = RunStatus.CANCELLED
+            run_state.cancel_requested = True
+            run_state.cancelled_at = utc_now()
+            run_state.completed_at = utc_now()
+            run_state.error_code = exc.code
+            run_state.error_message = exc.message
+            run_state = await self.storage.update_run(run_state)
+            await self._save_checkpoint(run_state)
+            yield StreamEvent(
+                event="run.cancelled",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={"reason": exc.message, "usage": run_state.usage.to_dict()},
+            )
         except HarnessError as exc:
             await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
@@ -576,6 +603,36 @@ class AgentRuntime:
                 run_id=run_state.run_id,
                 step=run_state.current_step,
                 data={"error_code": "INTERNAL_ERROR", "error_message": run_state.error_message},
+            )
+
+    async def _is_cancel_requested(self, run_state: RunState) -> bool:
+        if run_state.cancel_requested:
+            return True
+        fresh = await self.storage.get_run(run_state.run_id)
+        if fresh is not None and fresh.cancel_requested:
+            run_state.cancel_requested = True
+            return True
+        return False
+
+    async def _append_cancelled_tool_messages(
+        self,
+        run_state: RunState,
+        tool_calls: list[ToolCall],
+        completed_ids: set[str],
+    ) -> None:
+        for pending in tool_calls:
+            if pending.id in completed_ids:
+                continue
+            await self.storage.append_message(
+                run_state.session_id,
+                Message(
+                    role=Role.TOOL,
+                    name=pending.name,
+                    tool_call_id=pending.id,
+                    content="[用户取消] 该工具调用未执行",
+                    metadata={"cancelled": True},
+                ),
+                run_id=run_state.run_id,
             )
 
     async def _execute_tool_batch(
@@ -608,6 +665,12 @@ class AgentRuntime:
         completed_tool_call_ids = set(completed_tool_messages)
         fingerprints: list[str] = list(run_state.metadata.get("tool_fingerprints", []))
 
+        if await self._is_cancel_requested(run_state):
+            await self._append_cancelled_tool_messages(
+                run_state, tool_calls, completed_tool_call_ids
+            )
+            raise RunCancelledError("Run cancelled before tool batch")
+
         for idx, raw_call in enumerate(tool_calls):
             tool_call = await self.pipeline.run_before_tool(mw_ctx, raw_call)
 
@@ -628,6 +691,12 @@ class AgentRuntime:
                     )
                 )
                 continue
+
+            if await self._is_cancel_requested(run_state):
+                await self._append_cancelled_tool_messages(
+                    run_state, tool_calls[idx:], completed_tool_call_ids
+                )
+                raise RunCancelledError("Run cancelled during tool batch")
 
             fingerprint = self._tool_fingerprint(tool_call)
             repeats = self._count_trailing_repeats(fingerprints, fingerprint)

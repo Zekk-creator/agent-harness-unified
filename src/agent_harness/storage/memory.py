@@ -18,6 +18,7 @@ from agent_harness.core.types import (
     Checkpoint,
     Message,
     RunState,
+    RunStatus,
     Session,
     ApiKey,
     ToolInvocation,
@@ -207,6 +208,28 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             run = self._runs.get(run_id)
             return copy.deepcopy(run) if run else None
+
+    async def request_run_cancel(self, run_id: str) -> bool:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                raise NotFoundError(f"Run '{run_id}' not found")
+            if run.status in {
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+            }:
+                return False
+            run.cancel_requested = True
+            run.updated_at = utc_now()
+            return True
+
+    async def cancel_pending_approvals(self, run_id: str) -> None:
+        async with self._lock:
+            for item in self._approvals.values():
+                if item.run_id == run_id and item.status == ApprovalStatus.PENDING:
+                    item.status = ApprovalStatus.CANCELLED
+                    item.decided_at = utc_now()
 
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
         async with self._lock:

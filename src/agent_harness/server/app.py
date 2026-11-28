@@ -15,7 +15,7 @@ from agent_harness.core.errors import (
     HarnessError,
     NotFoundError,
 )
-from agent_harness.core.types import ApprovalDecision, Session, utc_now
+from agent_harness.core.types import ApprovalDecision, RunStatus, Session, utc_now
 from agent_harness.server.deps import HarnessContainer, build_container
 from agent_harness.server.schemas import (
     CreateRunRequest,
@@ -311,6 +311,37 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             temperature=req.temperature,
         )
         return run_state.to_dict()
+
+    @app.post("/v1/runs/{run_id}/cancel", status_code=202)
+    async def cancel_run(run_id: str, request: Request) -> dict[str, Any]:
+        run_state = await get_run_for_request(run_id, request)
+        if run_state.status in {
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.CANCELLED,
+        }:
+            raise ConcurrencyConflictError(
+                f"Run '{run_id}' is already terminal ({run_state.status.value})"
+            )
+
+        if run_state.status in {RunStatus.PENDING, RunStatus.WAITING_APPROVAL}:
+            await app_container.storage.cancel_pending_approvals(run_id)
+            run_state.status = RunStatus.CANCELLED
+            run_state.cancel_requested = True
+            run_state.cancelled_at = utc_now()
+            run_state.completed_at = utc_now()
+            run_state.error_code = "RUN_CANCELLED"
+            run_state.error_message = "Run cancelled by operator"
+            updated = await app_container.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
+            return updated.to_dict()
+
+        requested = await app_container.storage.request_run_cancel(run_id)
+        if not requested:
+            raise ConcurrencyConflictError(f"Run '{run_id}' could not be cancelled")
+        latest = await app_container.storage.get_run(run_id)
+        return (latest or run_state).to_dict()
 
     @app.get("/v1/runs/{run_id}/checkpoints")
     async def list_checkpoints(run_id: str, request: Request) -> dict[str, Any]:

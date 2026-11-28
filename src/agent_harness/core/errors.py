@@ -50,6 +50,12 @@ class GuardrailViolationError(HarnessError):
     code = "GUARDRAIL_VIOLATION"
 
 
+class RunCancelledError(HarnessError):
+    """Raised when an operator requests cancellation of a running run."""
+
+    code = "RUN_CANCELLED"
+
+
 class BudgetExceededError(HarnessError):
     """Raised when step, token, or wall-clock budget is exceeded."""
 

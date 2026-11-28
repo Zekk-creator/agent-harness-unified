@@ -44,6 +44,9 @@ class StorageBackend(ABC):
     @abstractmethod
     async def save_session_vault(self, session_id: str, vault: dict[str, Any]) -> None: ...
 
+    @abstractmethod
+    async def save_session_metadata(self, session_id: str, metadata: dict[str, Any]) -> None: ...
+
     # --- Messages ---
     @abstractmethod
     async def append_message(
@@ -93,3 +96,12 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+
+    # --- Artifacts ---
+    @abstractmethod
+    async def save_artifact(self, session_id: str, run_id: str, content: str) -> str: ...
+
+    @abstractmethod
+    async def read_artifact(
+        self, artifact_id: str, session_id: str, offset: int, limit: int
+    ) -> tuple[str, int] | None: ...

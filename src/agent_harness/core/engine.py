@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from typing import Any, AsyncIterator
 
 from agent_harness.config import RuntimeSettings
-from agent_harness.core.context import ContextManager
+from agent_harness.core.context import ContextManager, ContextSnapshot
 from agent_harness.core.errors import (
     BudgetExceededError,
     HarnessError,
@@ -37,7 +38,10 @@ from agent_harness.core.types import (
 from agent_harness.providers.base import ModelProvider, ModelRequest
 from agent_harness.storage.base import StorageBackend
 from agent_harness.tools.base import ToolContext
+from agent_harness.tools.builtins import create_artifact_tool
 from agent_harness.tools.registry import ToolExecutor, ToolRegistry
+
+logger = logging.getLogger("agent_harness.engine")
 
 
 class AgentRuntime:
@@ -70,6 +74,7 @@ class AgentRuntime:
         )
         self.pipeline = MiddlewarePipeline(middlewares)
         self.tracer = Tracer(self.storage)
+        self.tool_registry.register_system(create_artifact_tool(self.storage))
 
     async def run(
         self,
@@ -274,6 +279,66 @@ class AgentRuntime:
         ):
             yield event
 
+    async def _build_context_with_summary(
+        self,
+        *,
+        session: Session,
+        run_state: RunState,
+        system_prompt: str,
+        history: list[Message],
+        vault: PIIVault,
+    ) -> ContextSnapshot:
+        compacted_ids = set(session.metadata.get("compacted_message_ids", []))
+        summary = str(session.metadata.get("compacted_summary", "") or "")
+        active = [msg for msg in history if msg.message_id not in compacted_ids]
+        snapshot = self.context_manager.build_context(
+            system_prompt=system_prompt,
+            history=active,
+            extra_instructions=summary or None,
+        )
+        if not snapshot.dropped_messages or not self.settings.enable_summary_compaction:
+            return snapshot
+
+        dropped_text = "\n".join(
+            f"{msg.role.value}: {(msg.content or '')[:400]}"
+            for msg in snapshot.dropped_messages
+        )
+        prompt = (
+            "请把【已有摘要】与【新增历史对话】合并成一段不超过 200 字的事实摘要，"
+            "保留关键实体、结论与用户诉求，不要编造。\n\n"
+            f"【已有摘要】{summary or '无'}\n\n【新增历史对话】\n{dropped_text}"
+        )
+        try:
+            summary_resp = await self.provider.generate(
+                ModelRequest(
+                    messages=[Message(role=Role.USER, content=prompt)],
+                    tools=[],
+                    model=run_state.model,
+                )
+            )
+        except Exception:
+            logger.warning("摘要压缩失败，降级为确定性裁剪", exc_info=True)
+            return snapshot
+
+        run_state.usage.add(summary_resp.usage)
+        cleaned = self.pii_sanitizer.sanitize_text(summary_resp.content or "", vault).strip()
+        if cleaned:
+            summary = cleaned
+            compacted_ids.update(msg.message_id for msg in snapshot.dropped_messages)
+            session.metadata["compacted_summary"] = summary
+            session.metadata["compacted_message_ids"] = sorted(compacted_ids)
+            try:
+                await self.storage.save_session_metadata(session.session_id, session.metadata)
+            except Exception:
+                logger.warning("会话摘要落盘失败", exc_info=True)
+
+        active = [msg for msg in history if msg.message_id not in compacted_ids]
+        return self.context_manager.build_context(
+            system_prompt=system_prompt,
+            history=active,
+            extra_instructions=summary or None,
+        )
+
     async def _execute_loop(
         self,
         *,
@@ -342,9 +407,12 @@ class AgentRuntime:
                     mw_ctx = MiddlewareContext(run_state=run_state, step=step, pii_vault=vault)
 
                     history = await self.storage.list_messages(run_state.session_id)
-                    snapshot = self.context_manager.build_context(
+                    snapshot = await self._build_context_with_summary(
+                        session=session,
+                        run_state=run_state,
                         system_prompt=system_prompt,
                         history=history,
+                        vault=vault,
                     )
                     prompt_messages = await self.pipeline.run_before_model(mw_ctx, snapshot.messages)
 
@@ -633,6 +701,10 @@ class AgentRuntime:
                     allowed_tools=allowed_tools,
                 )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
+                if tool_call.name != "read_artifact":
+                    result.output, result.truncated = await self._offload_tool_output(
+                        run_state, result.output
+                    )
                 tool_span.attributes.update(
                     {
                         "ok": result.ok,
@@ -670,6 +742,26 @@ class AgentRuntime:
         run_state.pending_approval_id = None
         await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
         return False, events
+
+    async def _offload_tool_output(self, run_state: RunState, output: str) -> tuple[str, bool]:
+        if len(output) <= self.settings.tool_output_max_chars:
+            return output, False
+        try:
+            artifact_id = await self.storage.save_artifact(
+                run_state.session_id, run_state.run_id, output
+            )
+        except Exception:
+            logger.warning("工件写入失败，降级为首尾截断", exc_info=True)
+            return self.context_manager.truncate_tool_output(output)
+
+        preview_len = int(self.settings.tool_output_max_chars * 0.6)
+        preview = (
+            f"{output[:preview_len]}\n\n"
+            f"... [底座外部卸载提示：完整输出共 {len(output)} 字符，已存入工件 '{artifact_id}'。"
+            f"如需查看更多细节，请调用 read_artifact(artifact_id='{artifact_id}', "
+            f"offset={preview_len}, limit=2000) 分页读取] ..."
+        )
+        return preview, True
 
     @staticmethod
     def _tool_fingerprint(tool_call: ToolCall) -> str:

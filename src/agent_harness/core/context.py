@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from agent_harness.core.types import Message, Role
 
@@ -32,6 +32,7 @@ class ContextSnapshot:
     messages: list[Message]
     estimated_tokens: int
     compacted_count: int = 0
+    dropped_messages: list[Message] = field(default_factory=list)
 
 
 class ContextManager:
@@ -96,6 +97,7 @@ class ContextManager:
         used_tokens = sum(estimate_message_tokens(m) for m in pinned_msgs)
         kept_groups: list[list[Message]] = []
         dropped_count = 0
+        dropped_messages: list[Message] = []
 
         for group in reversed(groups):
             group_tokens = sum(estimate_message_tokens(m) for m in group)
@@ -104,6 +106,8 @@ class ContextManager:
                 used_tokens += group_tokens
             else:
                 dropped_count += len(group)
+                # groups 是逆序处理的，前插保证 dropped_messages 仍是时间顺序
+                dropped_messages = [*group, *dropped_messages]
 
         kept_groups.reverse()
         selected_regular = [m for g in kept_groups for m in g]
@@ -127,4 +131,5 @@ class ContextManager:
             messages=final_messages,
             estimated_tokens=total_tokens,
             compacted_count=dropped_count,
+            dropped_messages=dropped_messages,
         )

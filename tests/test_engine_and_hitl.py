@@ -335,6 +335,65 @@ class TestAgentRuntimeAndHITL(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(second.status, RunStatus.COMPLETED)
 
+    async def test_multiple_high_risk_calls_use_sequential_approval_queue(self) -> None:
+        executed: list[str] = []
+
+        @tool(name="danger_a", risk_level=RiskLevel.HIGH, requires_approval=True)
+        async def danger_a(target: str) -> str:
+            executed.append(f"a:{target}")
+            return f"a:{target}"
+
+        @tool(name="danger_b", risk_level=RiskLevel.HIGH, requires_approval=True)
+        async def danger_b(target: str) -> str:
+            executed.append(f"b:{target}")
+            return f"b:{target}"
+
+        self.registry.register(danger_a)
+        self.registry.register(danger_b)
+        provider = MockProvider(
+            responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="c_a", name="danger_a", arguments={"target": "x"}),
+                        ToolCall(id="c_b", name="danger_b", arguments={"target": "y"}),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="all done", finish_reason="stop"),
+            ]
+        )
+        runtime = AgentRuntime(
+            provider=provider,
+            storage=self.storage,
+            tool_registry=self.registry,
+        )
+
+        paused = await runtime.run_and_return(
+            session_id=self.session.session_id,
+            user_input="do both",
+        )
+        self.assertEqual(paused.status, RunStatus.WAITING_APPROVAL)
+        self.assertEqual(len(paused.pending_tool_calls), 2)
+
+        first = await runtime.resume_run(
+            run_id=paused.run_id,
+            decision=ApprovalDecision(approved=True, reviewer="alice"),
+        )
+        self.assertEqual(first.status, RunStatus.WAITING_APPROVAL)
+        self.assertEqual(len(first.pending_tool_calls), 1)
+        self.assertEqual(executed, ["a:x"])
+
+        second = await runtime.resume_run(
+            run_id=first.run_id,
+            decision=ApprovalDecision(approved=True, reviewer="bob"),
+        )
+        self.assertEqual(second.status, RunStatus.COMPLETED)
+        self.assertEqual(executed, ["a:x", "b:y"])
+
+        approvals = await self.storage.list_approvals(run_id=paused.run_id)
+        self.assertEqual(len(approvals), 2)
+        self.assertTrue(all(item.status == ApprovalStatus.APPROVED for item in approvals))
+
     async def test_budget_exceeded_marks_run_failed(self) -> None:
         provider = MockProvider(
             responses=[

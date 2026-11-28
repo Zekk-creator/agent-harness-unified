@@ -7,8 +7,11 @@ import operator
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from agent_harness.core.types import RiskLevel
-from agent_harness.tools.base import ToolSpec, tool
+from agent_harness.storage.base import StorageBackend
+from agent_harness.tools.base import ToolContext, ToolSpec, tool
 
 _ALLOWED_BINOPS: dict[type[ast.operator], Any] = {
     ast.Add: operator.add,
@@ -34,6 +37,41 @@ def _safe_eval_math(node: ast.AST) -> float:
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
         return float(_ALLOWED_UNARYOPS[type(node.op)](_safe_eval_math(node.operand)))
     raise ValueError("Unsupported arithmetic expression")
+
+
+class ReadArtifactArgs(BaseModel):
+    artifact_id: str = Field(..., description="外部工件 ID，例如 art_a1b2c3d4e5f6")
+    offset: int = Field(default=0, ge=0, description="起始读取字符偏移量")
+    limit: int = Field(default=2000, ge=100, le=3000, description="单次读取字符上限")
+
+
+def create_artifact_tool(storage: StorageBackend) -> ToolSpec:
+    """内置系统工具：按会话隔离地分页读取被卸载的超长工具输出。"""
+
+    @tool(
+        name="read_artifact",
+        description=(
+            "当工具输出过长被自动卸载为 artifact_id 时，用此工具按字符偏移量分页读取完整细节。"
+        ),
+        args_schema=ReadArtifactArgs,
+        system=True,
+    )
+    async def read_artifact(args: ReadArtifactArgs, ctx: ToolContext) -> str:
+        result = await storage.read_artifact(
+            args.artifact_id, ctx.session_id, args.offset, args.limit
+        )
+        if result is None:
+            return f"[读取失败] 未找到工件 '{args.artifact_id}' 或无权访问。"
+
+        chunk, total = result
+        end = args.offset + len(chunk)
+        has_more = end < total
+        footer = f"\n--- [分页信息：当前展示 {args.offset}~{end} / 共 {total} 字符"
+        footer += f"，后续可传 offset={end}" if has_more else "，已全部读完"
+        footer += "] ---"
+        return chunk + footer
+
+    return read_artifact
 
 
 def create_default_tools() -> list[ToolSpec]:

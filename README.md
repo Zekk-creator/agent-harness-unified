@@ -1,129 +1,196 @@
-# Agent Harness — 应用级 AI Agent 运行底座
+# Agent Harness — 统一 Agent 运行时底座
 
-基于 **Python 3.11 + FastAPI + OpenAI 兼容协议 + PostgreSQL (`asyncpg`)** 构建的应用级 AI Agent 运行时底座，面向生产环境提供完整的执行闭环、状态持久化、人机协同审批（HITL）、安全护栏与全链路可观测性。
+由两个底座合并而来：保留 **FastAPI + SSE + PostgreSQL + Docker** 的应用壳，
+并移植运行时内核的 **工具治理、PII 双向还原、死循环熔断、摘要压缩与工件卸载**。
 
-## 架构总览
+## 核心能力
+
+- **执行模型**：Session（会话）+ Run（单次任务）分离；ReAct 循环，支持 SSE 流式输出与断点恢复。
+- **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
+- **工具治理**：
+  - Pydantic 参数模型强校验（类型/正则/默认值）；
+  - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
+  - `required_roles` RBAC；
+  - 工具可读取只读 `ToolContext`（tenant/user/session/run/roles）；
+  - 只有显式 `idempotent=True` 且非高危的工具才允许自动重试。
+- **HITL 审批**：审批记录落库，支持并行高危调用的顺序审批；审批期间 run 保持 `WAITING_APPROVAL`，
+  工具真正执行后才切 `RUNNING`，崩溃后可重试；已有 tool 响应的调用不会重复执行。
+- **PII 双向还原**：会话级 vault，模型侧用 `[PHONE_1]` 等占位符，工具执行前还原，
+  工具输出/assistant 输出再脱敏，最终回复还原；vault 落库，重启后可继续。
+- **上下文工程**：工具调用配对安全的窗口裁剪、滚动摘要压缩、超长输出外部卸载 +
+  `read_artifact` 分页读取。
+- **可观测与审计**：trace span 落库、结构化审计中间件、分步 checkpoint。
+- **工程化**：`uv` 管理、迁移脚本、Dockerfile、docker-compose、CLI、CI。
+
+## 目录结构
 
 ```text
-agent_harness/
-├── migrations/
-│   └── 001_init.sql                # PostgreSQL 生产表结构（sessions/runs/messages/checkpoints/approvals/trace_spans）
+agent-harness-unified/
+├── migrations/                  # 001 初始化 / 002 消息 seq 唯一 / 003 工具治理 / 004 PII vault / 005 工件
 ├── src/agent_harness/
-│   ├── config.py                   # 环境变量与 .env 类型化配置加载
+│   ├── config.py                # 环境变量 / .env 类型化配置
+│   ├── cli.py                   # serve / migrate / run / doctor
 │   ├── core/
-│   │   ├── types.py                # 领域模型（Session, RunState, Message, Checkpoint, Approval, TraceSpan, StreamEvent）
-│   │   ├── errors.py               # 结构化异常体系（预算超限、护栏拦截、乐观锁冲突、上游重试等）
-│   │   ├── context.py              # 上下文工程（Token 预算、工具调用配对安全压缩、大输出头尾截断）
-│   │   ├── middleware.py           # 中间件管道（PII/密钥脱敏、策略护栏、结构化审计日志）
-│   │   ├── tracing.py              # 全链路 Trace/Span 采集并持久化至 PostgreSQL
-│   │   └── engine.py               # 核心 AgentRuntime（ReAct 循环、预算熔断、Checkpoint 断点续跑、HITL 暂停与恢复、SSE 流式输出）
-│   ├── providers/
-│   │   ├── base.py                 # ModelProvider 抽象协议
-│   │   ├── openai_compat.py        # OpenAI 兼容 HTTP/SSE 客户端（支持 429/5xx 指数退避重试与流式 tool_calls 拼装）
-│   │   └── mock.py                 # 确定性脚本化 MockProvider（用于离线回归与单元测试）
-│   ├── tools/
-│   │   ├── base.py                 # @tool 装饰器与自动 OpenAI JSON Schema 生成
-│   │   ├── registry.py             # ToolRegistry & ToolExecutor（参数校验、超时控制、重试退避、高危审批判定）
-│   │   └── builtins.py             # 内置安全工具与高危审批演示工具
-│   ├── storage/
-│   │   ├── base.py                 # StorageBackend 抽象契约
-│   │   ├── postgres.py             # PostgreSQL asyncpg 连接池 + JSONB + 乐观锁并发控制实现
-│   │   └── memory.py               # 异步安全内存后端（本地开发与单元测试）
-│   ├── server/
-│   │   ├── app.py                  # FastAPI REST + SSE 服务（/v1/sessions, /v1/runs, /v1/approvals, /v1/traces 等）
-│   │   ├── deps.py                 # 依赖注入容器与生命周期管理
-│   │   └── schemas.py              # 请求校验模型
-│   └── cli.py                      # 运维 CLI（serve / migrate / run / doctor）
-├── tests/                          # 完整自动化测试套件
-├── docker-compose.yml              # PostgreSQL 16 + Harness API 一键启动编排
-└── Dockerfile                      # 生产容器镜像
+│   │   ├── engine.py            # AgentRuntime：ReAct、预算、HITL、摘要、卸载
+│   │   ├── types.py             # Session / RunState / Message / Approval / TraceSpan
+│   │   ├── context.py           # 窗口裁剪 + 原子组 + 摘要触发
+│   │   ├── pii.py               # PIIVault / PIISanitizer
+│   │   ├── middleware.py        # PII 双向网关、策略护栏、审计
+│   │   ├── errors.py            # 结构化异常（含 LOOP_DETECTED）
+│   │   └── tracing.py           # span 采集并落库
+│   ├── providers/               # OpenAI-compatible（流式/非流式、重试、退避）
+│   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
+│   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
+│   └── server/                  # FastAPI REST + SSE
+└── tests/                       # 34 项测试（含真实 PostgreSQL 集成）
 ```
 
-## 快速启动
+## 快速开始
 
-### 方式一：Docker Compose（推荐，含 PostgreSQL 16）
+### Docker Compose
 
 ```bash
 cp .env.example .env
-# 在 .env 中填入你的 HARNESS_OPENAI_BASE_URL、HARNESS_OPENAI_API_KEY、HARNESS_OPENAI_MODEL
+# 填入 HARNESS_OPENAI_BASE_URL / HARNESS_OPENAI_API_KEY / HARNESS_OPENAI_MODEL
 docker compose up --build -d
 ```
 
-服务启动后访问：
-- 健康检查：`GET http://localhost:8000/healthz`
-- 就绪探针（验证 PostgreSQL 连通性）：`GET http://localhost:8000/readyz`
-- OpenAPI 文档：`http://localhost:8000/docs`
+- 健康检查：`GET /healthz`
+- 就绪探针：`GET /readyz`
+- OpenAPI：`http://localhost:8000/docs`
 
-### 方式二：本地 Python 环境运行
+### 本地运行
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-
+uv sync --extra dev
 cp .env.example .env
-# 1. 初始化 PostgreSQL 表结构
-harness migrate --migrations-dir migrations
-
-# 2. 启动 HTTP/SSE 服务
-harness serve --host 0.0.0.0 --port 8000
+uv run harness migrate --migrations-dir migrations
+uv run harness serve --host 0.0.0.0 --port 8000
 ```
 
-如需在不启动数据库、不消耗 Token 的情况下快速体验，可直接切换为内存存储与 Mock 模型：
+无数据库/无 Token 体验：
 
 ```bash
-HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock harness serve
+HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 ```
 
-## 对接不同 OpenAI 兼容模型服务
+## 关键配置
 
-只需修改 `.env` 中的三个参数即可无缝切换：
-
-| 平台 / 服务 | `HARNESS_OPENAI_BASE_URL` | `HARNESS_OPENAI_MODEL` 示例 |
+| 变量 | 默认值 | 作用 |
 | :--- | :--- | :--- |
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` / `gpt-4.1` |
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
-| 通义千问 (DashScope) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
-| 本地 vLLM / Ollama | `http://localhost:11434/v1` | `qwen2.5:14b` |
+| `HARNESS_MAX_STEPS` | 12 | 单 run 最大推理步数 |
+| `HARNESS_MAX_TOTAL_TOKENS` | 32000 | 单 run token 上限 |
+| `HARNESS_RUN_TIMEOUT_SECONDS` | 180 | 单 run 墙钟上限 |
+| `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
+| `HARNESS_CONTEXT_MAX_TOKENS` | 16000 | 单次上下文预算 |
+| `HARNESS_TOOL_OUTPUT_MAX_CHARS` | 4000 | 超长输出卸载阈值 |
+| `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
+| `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
+| `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
 
-## 核心 HTTP & SSE 接口
+## HTTP & SSE
 
-1. **创建会话**
-   ```bash
-   curl -X POST http://localhost:8000/v1/sessions \
-     -H "Content-Type: application/json" \
-     -d '{"tenant_id":"acme","user_id":"u_001","title":"Ops Assistant"}'
-   ```
-2. **同步执行一次 Run**
-   ```bash
-   curl -X POST http://localhost:8000/v1/runs \
-     -H "Content-Type: application/json" \
-     -d '{"session_id":"sess_xxx","input":"计算 (128 + 64) * 3.5"}'
-   ```
-3. **流式执行（SSE）**
-   ```bash
-   curl -N -X POST http://localhost:8000/v1/runs/stream \
-     -H "Content-Type: application/json" \
-     -d '{"session_id":"sess_xxx","input":"查一下当前 UTC 时间"}'
-   ```
-4. **高危工具人机审批（HITL）与断点恢复**
-   - 当模型调用 `requires_approval=True` 或 `risk_level=HIGH/CRITICAL` 的工具时，Run 自动进入 `waiting_approval` 状态并持久化 Checkpoint 与 Approval 记录。
-   - 审批并恢复执行：
-     ```bash
-     curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
-       -H "Content-Type: application/json" \
-       -d '{"approved":true,"reviewer":"alice","comment":"Verified change ticket"}'
-     ```
-5. **可观测性查询**
-   - 查询全链路 Span：`GET /v1/runs/{run_id}/traces`
-   - 查询分步 Checkpoint：`GET /v1/runs/{run_id}/checkpoints`
-
-## 运行自动化测试
+创建会话（可选白名单与角色）：
 
 ```bash
-# 使用 pytest
-pytest -v
-
-# 或零额外依赖使用标准库 unittest
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+curl -X POST http://localhost:8000/v1/sessions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tenant_id":"acme",
+    "user_id":"u_001",
+    "allowed_tools":["calculator"],
+    "user_roles":["ops"]
+  }'
 ```
+
+同步/流式执行：
+
+```bash
+curl -X POST http://localhost:8000/v1/runs \
+  -H "Content-Type: application/json" \
+  -d '{"session_id":"sess_xxx","input":"计算 (128 + 64) * 3.5"}'
+
+curl -N -X POST http://localhost:8000/v1/runs/stream \
+  -H "Content-Type: application/json" \
+  -d '{"session_id":"sess_xxx","input":"查一下当前 UTC 时间"}'
+```
+
+审批：
+
+```bash
+# 待审批列表
+curl http://localhost:8000/v1/approvals?run_id=run_xxx
+
+# 审批界面看明文参数（不写回状态）
+curl http://localhost:8000/v1/approvals/{approval_id}/preview
+
+# 批准/驳回并恢复
+curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
+  -H "Content-Type: application/json" \
+  -d '{"approved":true,"reviewer":"alice","comment":"LGTM"}'
+```
+
+其它：`GET /v1/runs/{run_id}/checkpoints`、`GET /v1/runs/{run_id}/traces`、`GET /v1/tools`。
+
+## 工具写法
+
+```python
+from pydantic import BaseModel, Field
+from agent_harness import RiskLevel, ToolContext, tool
+
+
+class RefundArgs(BaseModel):
+    phone: str = Field(..., pattern=r"^1[3-9]\d{9}$")
+    amount: float = Field(..., gt=0)
+
+
+@tool(
+    name="refund",
+    args_schema=RefundArgs,
+    risk_level=RiskLevel.HIGH,
+    requires_approval=True,
+)
+async def refund(args: RefundArgs, ctx: ToolContext) -> str:
+    # ctx.tenant_id / ctx.user_id / ctx.session_id 可用于业务侧数据隔离
+    return f"已为 {args.phone} 退款 {args.amount}"
+```
+
+普通函数仍可用类型注解自动生成 schema：
+
+```python
+@tool(name="utc_clock")
+def utc_clock() -> dict[str, str]:
+    ...
+```
+
+需要重试的工具必须显式声明幂等：
+
+```python
+@tool(name="sync_order", max_retries=2, idempotent=True)
+async def sync_order(order_id: str) -> dict[str, str]:
+    ...
+```
+
+## 测试
+
+```bash
+uv run pytest -q
+uv run ruff check src tests
+```
+
+真实 PostgreSQL 集成测试默认尝试 `localhost:5433`，可用 `HARNESS_TEST_PG_DSN` 覆盖；
+数据库不可用时自动 skip。CI 使用 PostgreSQL 16 service。
+
+## 数据表
+
+`harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
+`harness_approvals`、`harness_trace_spans`、`harness_artifacts`。
+
+## 已知边界
+
+- `pii_vault` 当前是明文 JSONB 落库；生产应做 KMS/信封加密或独立密钥存储。
+- API 层尚未内置鉴权与租户过滤；对外暴露前需要网关或中间件补齐。
+- 高危工具仍是 at-least-once：工具已产生副作用但 tool 消息未落库时，重试可能重复执行；
+  业务工具应使用幂等键。
+- 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。
+- token 估算为启发式，最终以 provider 返回的 usage 为准。

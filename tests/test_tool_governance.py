@@ -155,7 +155,7 @@ class TestToolGovernance(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(run.status, RunStatus.COMPLETED)
         exposed = {item["function"]["name"] for item in provider.recorded_requests[0].tools}
-        self.assertEqual(exposed, {"calculator"})
+        self.assertEqual(exposed, {"calculator", "read_artifact"})
 
         approvals = await storage.list_approvals(run_id=run.run_id)
         self.assertEqual(approvals, [], "未授权工具不应进入 HITL 审批")

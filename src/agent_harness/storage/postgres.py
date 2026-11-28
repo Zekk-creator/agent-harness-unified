@@ -21,6 +21,7 @@ from agent_harness.core.types import (
     ToolCall,
     TraceSpan,
     Usage,
+    new_id,
     utc_now,
 )
 from agent_harness.storage.base import StorageBackend
@@ -186,6 +187,61 @@ class PostgresStorage(StorageBackend):
             )
         if row is None:
             raise NotFoundError(f"Session '{session_id}' not found")
+
+    async def save_session_metadata(self, session_id: str, metadata: dict[str, Any]) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_sessions
+                SET metadata = $2::jsonb, updated_at = $3
+                WHERE session_id = $1
+                RETURNING session_id
+                """,
+                session_id,
+                json.dumps(metadata, ensure_ascii=False),
+                utc_now(),
+            )
+        if row is None:
+            raise NotFoundError(f"Session '{session_id}' not found")
+
+    async def save_artifact(self, session_id: str, run_id: str, content: str) -> str:
+        artifact_id = new_id("art")
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_artifacts (artifact_id, session_id, run_id, content)
+                VALUES ($1, $2, $3, $4)
+                """,
+                artifact_id,
+                session_id,
+                run_id,
+                content,
+            )
+        return artifact_id
+
+    async def read_artifact(
+        self, artifact_id: str, session_id: str, offset: int, limit: int
+    ) -> tuple[str, int] | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT content
+                FROM harness_artifacts
+                WHERE artifact_id = $1 AND session_id = $2
+                """,
+                artifact_id,
+                session_id,
+            )
+        if row is None:
+            return None
+        content = row["content"]
+        total = len(content)
+        safe_offset = max(0, min(offset, total))
+        safe_limit = max(1, limit)
+        return content[safe_offset : safe_offset + safe_limit], total
 
     async def append_message(
         self, session_id: str, message: Message, *, run_id: str | None = None

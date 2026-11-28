@@ -16,6 +16,7 @@ from agent_harness.core.types import (
     RunState,
     Session,
     TraceSpan,
+    new_id,
     utc_now,
 )
 from agent_harness.storage.base import StorageBackend
@@ -32,6 +33,7 @@ class InMemoryStorage(StorageBackend):
         self._checkpoints: dict[str, list[Checkpoint]] = {}
         self._approvals: dict[str, ApprovalRequest] = {}
         self._spans: dict[str, list[TraceSpan]] = {}
+        self._artifacts: dict[tuple[str, str], str] = {}
 
     async def create_session(self, session: Session) -> Session:
         async with self._lock:
@@ -64,6 +66,32 @@ class InMemoryStorage(StorageBackend):
                 raise NotFoundError(f"Session '{session_id}' not found")
             session.pii_vault = copy.deepcopy(vault)
             session.updated_at = utc_now()
+
+    async def save_session_metadata(self, session_id: str, metadata: dict[str, Any]) -> None:
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise NotFoundError(f"Session '{session_id}' not found")
+            session.metadata = copy.deepcopy(metadata)
+            session.updated_at = utc_now()
+
+    async def save_artifact(self, session_id: str, run_id: str, content: str) -> str:
+        artifact_id = new_id("art")
+        async with self._lock:
+            self._artifacts[(session_id, artifact_id)] = content
+        return artifact_id
+
+    async def read_artifact(
+        self, artifact_id: str, session_id: str, offset: int, limit: int
+    ) -> tuple[str, int] | None:
+        async with self._lock:
+            content = self._artifacts.get((session_id, artifact_id))
+        if content is None:
+            return None
+        total = len(content)
+        safe_offset = max(0, min(offset, total))
+        safe_limit = max(1, limit)
+        return content[safe_offset : safe_offset + safe_limit], total
 
     async def append_message(
         self, session_id: str, message: Message, *, run_id: str | None = None

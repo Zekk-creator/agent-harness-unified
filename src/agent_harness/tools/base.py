@@ -86,6 +86,7 @@ class ToolSpec:
     requires_approval: bool = False
     required_roles: tuple[str, ...] = ()
     idempotent: bool = False
+    system: bool = False
     timeout_seconds: float = 30.0
     max_retries: int = 1
     retry_backoff_seconds: float = 0.25
@@ -113,6 +114,7 @@ class ToolSpec:
             "requires_approval": self.requires_approval,
             "required_roles": list(self.required_roles),
             "idempotent": self.idempotent,
+            "system": self.system,
             "timeout_seconds": self.timeout_seconds,
             "max_retries": self.max_retries,
             "args_schema": self.args_schema.__name__ if self.args_schema else None,
@@ -128,6 +130,7 @@ def tool(
     requires_approval: bool = False,
     required_roles: tuple[str, ...] = (),
     idempotent: bool = False,
+    system: bool = False,
     timeout_seconds: float = 30.0,
     max_retries: int = 1,
     parameters_schema: dict[str, Any] | None = None,
@@ -159,6 +162,7 @@ def tool(
             requires_approval=requires_approval,
             required_roles=required_roles,
             idempotent=idempotent,
+            system=system,
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
         )

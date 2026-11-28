@@ -70,6 +70,7 @@ class RuntimeSettings:
     tool_output_max_chars: int = 4000
     max_consecutive_repeats: int = 2
     enable_pii_redaction: bool = True
+    enable_summary_compaction: bool = True
     require_approval_for_high_risk: bool = True
 
 
@@ -122,6 +123,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),
             max_consecutive_repeats=_env_int("HARNESS_MAX_CONSECUTIVE_REPEATS", 2),
             enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
+            enable_summary_compaction=_env_bool("HARNESS_ENABLE_SUMMARY_COMPACTION", True),
             require_approval_for_high_risk=_env_bool(
                 "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True
             ),

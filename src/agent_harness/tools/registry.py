@@ -21,9 +21,15 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self._system_tools: set[str] = set()
 
     def register(self, spec: ToolSpec) -> None:
         self._tools[spec.name] = spec
+
+    def register_system(self, spec: ToolSpec) -> None:
+        """注册底座内置系统工具：不受会话 allowed_tools 白名单限制。"""
+        self._tools[spec.name] = spec
+        self._system_tools.add(spec.name)
 
     def register_many(self, specs: list[ToolSpec]) -> None:
         for spec in specs:
@@ -35,9 +41,10 @@ class ToolRegistry:
     def list_specs(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
-    @staticmethod
-    def is_allowed(tool_name: str, allowed_tools: list[str] | None) -> bool:
-        """None 表示不限制（兼容旧会话）；显式列表表示最小权限白名单。"""
+    def is_allowed(self, tool_name: str, allowed_tools: list[str] | None) -> bool:
+        """None 表示不限制（兼容旧会话）；系统工具始终允许。"""
+        if tool_name in self._system_tools:
+            return True
         return allowed_tools is None or tool_name in allowed_tools
 
     def is_authorized(self, tool_name: str, roles: tuple[str, ...]) -> bool:
@@ -185,7 +192,6 @@ class ToolExecutor:
                     if isinstance(raw_result, str)
                     else json.dumps(raw_result, ensure_ascii=False, default=str)
                 )
-                output_str, truncated = self._context_manager.truncate_tool_output(output_str)
                 return ToolResult(
                     tool_call_id=tool_call.id,
                     tool_name=tool_call.name,
@@ -193,7 +199,6 @@ class ToolExecutor:
                     ok=True,
                     duration_ms=round((time.perf_counter() - start) * 1000.0, 3),
                     attempts=attempts,
-                    truncated=truncated,
                 )
             except asyncio.TimeoutError:
                 last_err = f"Tool '{tool_call.name}' timed out after {spec.timeout_seconds}s"

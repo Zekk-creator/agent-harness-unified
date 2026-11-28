@@ -1,0 +1,120 @@
+"""真实 PostgreSQL 集成测试：并发消息序号、乐观锁、会话治理字段、vault 与工件。
+
+默认尝试 localhost:5433；可通过 HARNESS_TEST_PG_DSN 覆盖。数据库不可用时自动 skip。
+每个用例创建独立的临时 schema，结束后 DROP SCHEMA CASCADE。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import unittest
+import uuid
+from pathlib import Path
+
+import asyncpg
+
+from agent_harness.core.errors import ConcurrencyConflictError
+from agent_harness.core.types import Message, Role, RunState, RunStatus, Session
+from agent_harness.storage.postgres import PostgresStorage
+
+DEFAULT_DSN = "postgresql://postgres:postgres@localhost:5433/postgres"
+MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
+
+
+class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.dsn = os.getenv("HARNESS_TEST_PG_DSN", DEFAULT_DSN)
+        self.schema = f"harness_test_{uuid.uuid4().hex[:8]}"
+        try:
+            admin = await asyncio.wait_for(asyncpg.connect(self.dsn), timeout=2.0)
+        except Exception as exc:
+            self.skipTest(f"PostgreSQL 不可用 ({self.dsn}): {exc}")
+            return
+        try:
+            await admin.execute(f'CREATE SCHEMA "{self.schema}"')
+        finally:
+            await admin.close()
+
+        self.pool = await asyncpg.create_pool(
+            self.dsn,
+            min_size=1,
+            max_size=5,
+            server_settings={"search_path": f'"{self.schema}"'},
+        )
+        self.storage = PostgresStorage(self.dsn, pool=self.pool)
+        await self.storage.apply_migrations(MIGRATIONS_DIR)
+
+    async def asyncTearDown(self) -> None:
+        pool = getattr(self, "pool", None)
+        if pool is not None:
+            await pool.close()
+        schema = getattr(self, "schema", None)
+        if schema:
+            admin = await asyncpg.connect(self.dsn)
+            try:
+                await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            finally:
+                await admin.close()
+
+    async def test_concurrent_message_sequence_is_unique(self) -> None:
+        session = await self.storage.create_session(Session(title="pg-concurrency"))
+
+        async def append(index: int) -> None:
+            await self.storage.append_message(
+                session.session_id, Message(role=Role.USER, content=f"m{index}")
+            )
+
+        await asyncio.gather(*(append(index) for index in range(20)))
+
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT seq_no FROM harness_messages WHERE session_id = $1 ORDER BY seq_no",
+                session.session_id,
+            )
+        seqs = [row["seq_no"] for row in rows]
+        self.assertEqual(seqs, list(range(1, 21)))
+
+    async def test_optimistic_lock_governance_vault_and_artifact(self) -> None:
+        session = await self.storage.create_session(
+            Session(
+                title="pg-state",
+                allowed_tools=["calculator"],
+                user_roles=("ops", "admin"),
+            )
+        )
+        loaded = await self.storage.get_session(session.session_id)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.allowed_tools, ["calculator"])
+        self.assertEqual(loaded.user_roles, ("ops", "admin"))
+
+        run = RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        run = await self.storage.create_run(run)
+        updated = await self.storage.update_run(run, expected_version=run.version)
+        self.assertEqual(updated.version, 2)
+        with self.assertRaises(ConcurrencyConflictError):
+            await self.storage.update_run(run, expected_version=1)
+
+        vault = {
+            "forward_map": {"13812345678": "[PHONE_1]"},
+            "reverse_map": {"[PHONE_1]": "13812345678"},
+            "counters": {"PHONE": 1},
+        }
+        await self.storage.save_session_vault(session.session_id, vault)
+        loaded = await self.storage.get_session(session.session_id)
+        self.assertEqual(loaded.pii_vault, vault)
+
+        artifact_id = await self.storage.save_artifact(
+            session.session_id, run.run_id, "hello world"
+        )
+        self.assertEqual(
+            await self.storage.read_artifact(artifact_id, session.session_id, 6, 5),
+            ("world", 11),
+        )
+        self.assertIsNone(
+            await self.storage.read_artifact(artifact_id, "other-session", 0, 5)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

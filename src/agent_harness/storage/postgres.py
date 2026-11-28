@@ -741,7 +741,7 @@ class PostgresStorage(StorageBackend):
             await conn.execute(
                 """
                 UPDATE harness_approvals
-                SET status = 'cancelled', updated_at = NOW()
+                SET status = 'cancelled'
                 WHERE run_id = $1 AND status = 'pending'
                 """,
                 run_id,

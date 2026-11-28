@@ -18,7 +18,10 @@ from agent_harness.core.api_keys import generate_api_key, hash_api_key
 from agent_harness.core.errors import ConcurrencyConflictError
 from agent_harness.core.types import (
     ApiKey,
+    ApprovalRequest,
+    ApprovalStatus,
     Message,
+    RiskLevel,
     Role,
     RunState,
     RunStatus,
@@ -191,6 +194,22 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         cancelled_run = await self.storage.get_run(run.run_id)
         self.assertIsNotNone(cancelled_run.cancel_requested)
         self.assertTrue(cancelled_run.cancel_requested)
+
+        approval = ApprovalRequest(
+            run_id=run.run_id,
+            session_id=session.session_id,
+            step=1,
+            tool_call_id="call-approval",
+            tool_name="danger",
+            arguments={"target": "cache"},
+            risk_level=RiskLevel.HIGH,
+            reason="test cancellation",
+        )
+        await self.storage.create_approval(approval)
+        await self.storage.cancel_pending_approvals(run.run_id)
+        cancelled_approval = await self.storage.get_approval(approval.approval_id)
+        self.assertIsNotNone(cancelled_approval)
+        self.assertEqual(cancelled_approval.status, ApprovalStatus.CANCELLED)
 
 
 if __name__ == "__main__":

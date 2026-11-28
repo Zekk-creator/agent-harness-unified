@@ -528,6 +528,7 @@ class AgentRuntime:
                         run_state = await self.storage.update_run(
                             run_state, expected_version=run_state.version
                         )
+                        await self._record_tenant_usage(session, run_state)
                         await self._save_checkpoint(run_state)
                         yield StreamEvent(
                             event="run.completed",
@@ -569,6 +570,7 @@ class AgentRuntime:
             run_state.error_code = exc.code
             run_state.error_message = exc.message
             run_state = await self.storage.update_run(run_state)
+            await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(
                 event="run.cancelled",
@@ -583,6 +585,7 @@ class AgentRuntime:
             run_state.error_message = exc.message
             run_state.completed_at = utc_now()
             run_state = await self.storage.update_run(run_state)
+            await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(
                 event="run.failed",
@@ -597,6 +600,7 @@ class AgentRuntime:
             run_state.error_message = f"{type(exc).__name__}: {exc}"
             run_state.completed_at = utc_now()
             run_state = await self.storage.update_run(run_state)
+            await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(
                 event="run.failed",
@@ -984,6 +988,17 @@ class AgentRuntime:
             state=run_state.to_dict(),
         )
         await self.storage.save_checkpoint(ckpt)
+
+    async def _record_tenant_usage(self, session: Session, run_state: RunState) -> None:
+        try:
+            await self.storage.add_tenant_usage(
+                session.tenant_id,
+                utc_now().date(),
+                runs_delta=1,
+                tokens_delta=run_state.usage.total_tokens,
+            )
+        except Exception:
+            logger.warning("记录租户用量失败", exc_info=True)
 
     async def _persist_vault(self, session_id: str, vault: PIIVault) -> None:
         await self.storage.save_session_vault(

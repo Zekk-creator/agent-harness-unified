@@ -7,6 +7,8 @@
 
 - **执行模型**：Session（会话）+ Run（单次任务）分离；ReAct 循环，支持 SSE 流式输出与断点恢复。
 - **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
+- **可取消与配额**：`POST /v1/runs/{id}/cancel` 协作式取消（含 `run.cancelled` 事件）；
+  按租户限制并发 run、每分钟请求数和每日 token，超限返回 `429`。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -33,7 +35,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -49,7 +51,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 45 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 52 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -150,6 +152,30 @@ curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
 
 其它：`GET /v1/runs/{run_id}/checkpoints`、`GET /v1/runs/{run_id}/traces`、`GET /v1/tools`。
 
+## Run 取消与租户配额
+
+```text
+POST /v1/runs/{run_id}/cancel
+```
+
+- `RUNNING`：写入取消标志，执行进程在步/工具边界检查，未执行的工具调用会补占位消息保持配对；
+- `WAITING_APPROVAL`/`PENDING`：直接取消，并把 pending approval 置为 `cancelled`；
+- 终态再次取消 → `409`；
+- SSE 事件流会收到 `run.cancelled`。
+
+配额管理：
+
+```bash
+harness set-quota --tenant acme --max-concurrent-runs 4 \
+  --max-requests-per-minute 60 --max-tokens-per-day 100000
+harness show-quota --tenant acme
+```
+
+- `TENANT_RATE_LIMITED`（`429` + `Retry-After: 60`）：固定分钟窗口；
+- `TENANT_CONCURRENCY_EXCEEDED`：活跃 run（running/waiting_approval/pending）超过上限；
+- `TENANT_TOKEN_QUOTA_EXCEEDED`：当日已用 token 超过上限，下一次创建 run 时拦截；
+- 每日用量在 run 进入终态时记账。
+
 ## 认证与租户隔离
 
 推荐启用 **按租户签发的 DB API Key**：
@@ -237,7 +263,8 @@ uv run ruff check src tests
 ## 数据表
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
-`harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`。
+`harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
+`harness_tenant_quotas`、`harness_tenant_usage`、`harness_rate_limit_windows`。
 
 ## 已知边界
 
@@ -249,3 +276,6 @@ uv run ruff check src tests
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
 - 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。
 - token 估算为启发式，最终以 provider 返回的 usage 为准。
+- Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
+  也没有独立 worker/队列，run 仍绑定 API 进程。
+- 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。

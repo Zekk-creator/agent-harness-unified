@@ -13,7 +13,7 @@ from rich.table import Table
 
 from agent_harness.config import load_settings
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
-from agent_harness.core.types import ApiKey, Session
+from agent_harness.core.types import ApiKey, Session, TenantQuota, utc_now
 from agent_harness.server.app import create_app
 from agent_harness.server.deps import build_container
 from agent_harness.storage.postgres import PostgresStorage
@@ -161,6 +161,96 @@ def revoke_api_key_command(key_id: str) -> None:
 
     asyncio.run(_run())
     console.print(f"[bold green]Revoked API key:[/] {key_id}")
+
+
+@cli.command("set-quota")
+@click.option("--tenant", required=True, help="Tenant id.")
+@click.option("--max-concurrent-runs", default=0, type=int, show_default=True, help="0 = unlimited.")
+@click.option("--max-requests-per-minute", default=0, type=int, show_default=True, help="0 = unlimited.")
+@click.option("--max-tokens-per-day", default=0, type=int, show_default=True, help="0 = unlimited.")
+def set_quota_command(
+    tenant: str,
+    max_concurrent_runs: int,
+    max_requests_per_minute: int,
+    max_tokens_per_day: int,
+) -> None:
+    """Create or update a tenant quota."""
+    settings = load_settings()
+    quota = TenantQuota(
+        tenant_id=tenant,
+        max_concurrent_runs=max_concurrent_runs,
+        max_requests_per_minute=max_requests_per_minute,
+        max_tokens_per_day=max_tokens_per_day,
+    )
+
+    async def _run() -> TenantQuota:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            return await storage.set_tenant_quota(quota)
+        finally:
+            await storage.close()
+
+    saved = asyncio.run(_run())
+    console.print(
+        f"[bold green]Quota saved[/] tenant={saved.tenant_id} "
+        f"concurrency={saved.max_concurrent_runs} "
+        f"rpm={saved.max_requests_per_minute} "
+        f"tokens/day={saved.max_tokens_per_day}"
+    )
+
+
+@cli.command("show-quota")
+@click.option("--tenant", default=None, help="Filter by tenant id.")
+def show_quota_command(tenant: str | None) -> None:
+    """Show tenant quotas and today's usage."""
+    settings = load_settings()
+
+    async def _run() -> tuple[list[TenantQuota], dict[str, object]]:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            if tenant:
+                quota = await storage.get_tenant_quota(tenant)
+                quotas = [quota] if quota else []
+                usage = await storage.get_tenant_usage(tenant, utc_now().date())
+                return quotas, {tenant: usage}
+            quotas = await storage.list_tenant_quotas()
+            usage_map = {}
+            for item in quotas:
+                usage_map[item.tenant_id] = await storage.get_tenant_usage(
+                    item.tenant_id, utc_now().date()
+                )
+            return quotas, usage_map
+        finally:
+            await storage.close()
+
+    quotas, usage_map = asyncio.run(_run())
+    table = Table(title="Tenant Quotas")
+    for column in (
+        "Tenant",
+        "Concurrent",
+        "RPM",
+        "Tokens/Day",
+        "Used Today",
+        "Runs Today",
+    ):
+        table.add_column(column)
+    for quota in quotas:
+        usage = usage_map.get(quota.tenant_id)
+        table.add_row(
+            quota.tenant_id,
+            str(quota.max_concurrent_runs),
+            str(quota.max_requests_per_minute),
+            str(quota.max_tokens_per_day),
+            str(getattr(usage, "tokens_used", 0)),
+            str(getattr(usage, "runs_count", 0)),
+        )
+    console.print(table)
 
 
 @cli.command()

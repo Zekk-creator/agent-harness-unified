@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ from agent_harness.core.types import (
     Session,
     ToolCall,
     ApiKey,
+    TenantQuota,
+    TenantUsage,
     ToolInvocation,
     TraceSpan,
     Usage,
@@ -598,6 +601,125 @@ class PostgresStorage(StorageBackend):
             )
         return self._row_to_run(row) if row else None
 
+    async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM harness_tenant_quotas WHERE tenant_id = $1", tenant_id
+            )
+        return self._row_to_tenant_quota(row) if row is not None else None
+
+    async def set_tenant_quota(self, quota: TenantQuota) -> TenantQuota:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO harness_tenant_quotas (
+                    tenant_id, max_concurrent_runs, max_requests_per_minute,
+                    max_tokens_per_day, updated_at
+                )
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (tenant_id) DO UPDATE
+                SET max_concurrent_runs = EXCLUDED.max_concurrent_runs,
+                    max_requests_per_minute = EXCLUDED.max_requests_per_minute,
+                    max_tokens_per_day = EXCLUDED.max_tokens_per_day,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                quota.tenant_id,
+                quota.max_concurrent_runs,
+                quota.max_requests_per_minute,
+                quota.max_tokens_per_day,
+            )
+        return self._row_to_tenant_quota(row)
+
+    async def list_tenant_quotas(self) -> list[TenantQuota]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM harness_tenant_quotas ORDER BY tenant_id"
+            )
+        return [self._row_to_tenant_quota(row) for row in rows]
+
+    async def increment_rate_limit(
+        self, tenant_id: str, window_start: datetime
+    ) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                """
+                INSERT INTO harness_rate_limit_windows (tenant_id, window_start, count)
+                VALUES ($1, $2, 1)
+                ON CONFLICT (tenant_id, window_start)
+                DO UPDATE SET count = harness_rate_limit_windows.count + 1
+                RETURNING count
+                """,
+                tenant_id,
+                window_start,
+            )
+        return int(count)
+
+    async def count_active_runs(self, tenant_id: str) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM harness_runs r
+                JOIN harness_sessions s ON s.session_id = r.session_id
+                WHERE s.tenant_id = $1
+                  AND r.status IN ('pending', 'running', 'waiting_approval')
+                """,
+                tenant_id,
+            )
+        return int(count)
+
+    async def get_tenant_usage(
+        self, tenant_id: str, usage_date: date
+    ) -> TenantUsage:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM harness_tenant_usage
+                WHERE tenant_id = $1 AND usage_date = $2
+                """,
+                tenant_id,
+                usage_date,
+            )
+        if row is None:
+            return TenantUsage(tenant_id=tenant_id, usage_date=usage_date)
+        return self._row_to_tenant_usage(row)
+
+    async def add_tenant_usage(
+        self,
+        tenant_id: str,
+        usage_date: date,
+        *,
+        runs_delta: int = 1,
+        tokens_delta: int = 0,
+    ) -> TenantUsage:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO harness_tenant_usage (
+                    tenant_id, usage_date, runs_count, tokens_used, updated_at
+                )
+                VALUES ($1, $2, $3, $4, NOW())
+                ON CONFLICT (tenant_id, usage_date) DO UPDATE
+                SET runs_count = harness_tenant_usage.runs_count + EXCLUDED.runs_count,
+                    tokens_used = harness_tenant_usage.tokens_used + EXCLUDED.tokens_used,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                tenant_id,
+                usage_date,
+                runs_delta,
+                tokens_delta,
+            )
+        return self._row_to_tenant_usage(row)
+
     async def request_run_cancel(self, run_id: str) -> bool:
         pool = self._require_pool()
         async with pool.acquire() as conn:
@@ -914,6 +1036,26 @@ class PostgresStorage(StorageBackend):
             review_comment=row["review_comment"],
             created_at=row["created_at"],
             decided_at=row["decided_at"],
+        )
+
+    @staticmethod
+    def _row_to_tenant_quota(row: Any) -> TenantQuota:
+        return TenantQuota(
+            tenant_id=row["tenant_id"],
+            max_concurrent_runs=int(row["max_concurrent_runs"]),
+            max_requests_per_minute=int(row["max_requests_per_minute"]),
+            max_tokens_per_day=int(row["max_tokens_per_day"]),
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_tenant_usage(row: Any) -> TenantUsage:
+        return TenantUsage(
+            tenant_id=row["tenant_id"],
+            usage_date=row["usage_date"],
+            runs_count=int(row["runs_count"]),
+            tokens_used=int(row["tokens_used"]),
+            updated_at=row["updated_at"],
         )
 
     @staticmethod

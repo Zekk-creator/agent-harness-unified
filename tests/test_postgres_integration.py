@@ -23,7 +23,9 @@ from agent_harness.core.types import (
     RunState,
     RunStatus,
     Session,
+    TenantQuota,
     ToolInvocation,
+    utc_now,
 )
 from agent_harness.storage.postgres import PostgresStorage
 
@@ -161,6 +163,34 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         await self.storage.revoke_api_key(api_key.key_id)
         revoked = await self.storage.get_api_key_by_hash(hash_api_key(raw_key))
         self.assertFalse(revoked.active)
+
+        quota = TenantQuota(
+            tenant_id="acme",
+            max_concurrent_runs=3,
+            max_requests_per_minute=20,
+            max_tokens_per_day=1000,
+        )
+        saved_quota = await self.storage.set_tenant_quota(quota)
+        self.assertEqual(saved_quota.max_tokens_per_day, 1000)
+        loaded_quota = await self.storage.get_tenant_quota("acme")
+        self.assertIsNotNone(loaded_quota)
+        self.assertEqual(loaded_quota.max_concurrent_runs, 3)
+
+        window = utc_now().replace(second=0, microsecond=0)
+        self.assertEqual(await self.storage.increment_rate_limit("acme", window), 1)
+        self.assertEqual(await self.storage.increment_rate_limit("acme", window), 2)
+
+        usage = await self.storage.add_tenant_usage(
+            "acme", utc_now().date(), runs_delta=1, tokens_delta=42
+        )
+        self.assertEqual(usage.tokens_used, 42)
+        loaded_usage = await self.storage.get_tenant_usage("acme", utc_now().date())
+        self.assertEqual(loaded_usage.tokens_used, 42)
+
+        self.assertTrue(await self.storage.request_run_cancel(run.run_id))
+        cancelled_run = await self.storage.get_run(run.run_id)
+        self.assertIsNotNone(cancelled_run.cancel_requested)
+        self.assertTrue(cancelled_run.cancel_requested)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from datetime import date, datetime
 from typing import Any
 
 from agent_harness.core.errors import (
@@ -21,6 +22,8 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     ApiKey,
+    TenantQuota,
+    TenantUsage,
     ToolInvocation,
     TraceSpan,
     new_id,
@@ -43,6 +46,9 @@ class InMemoryStorage(StorageBackend):
         self._artifacts: dict[tuple[str, str], str] = {}
         self._invocations: dict[tuple[str, str], ToolInvocation] = {}
         self._api_keys: dict[str, ApiKey] = {}
+        self._tenant_quotas: dict[str, TenantQuota] = {}
+        self._tenant_usage: dict[tuple[str, date], TenantUsage] = {}
+        self._rate_windows: dict[tuple[str, datetime], int] = {}
 
     async def create_session(self, session: Session) -> Session:
         async with self._lock:
@@ -208,6 +214,76 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             run = self._runs.get(run_id)
             return copy.deepcopy(run) if run else None
+
+    async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
+        async with self._lock:
+            quota = self._tenant_quotas.get(tenant_id)
+            return copy.deepcopy(quota) if quota else None
+
+    async def set_tenant_quota(self, quota: TenantQuota) -> TenantQuota:
+        async with self._lock:
+            stored = copy.deepcopy(quota)
+            stored.updated_at = utc_now()
+            self._tenant_quotas[stored.tenant_id] = stored
+            return copy.deepcopy(stored)
+
+    async def list_tenant_quotas(self) -> list[TenantQuota]:
+        async with self._lock:
+            items = [copy.deepcopy(item) for item in self._tenant_quotas.values()]
+        return sorted(items, key=lambda item: item.tenant_id)
+
+    async def increment_rate_limit(
+        self, tenant_id: str, window_start: datetime
+    ) -> int:
+        async with self._lock:
+            key = (tenant_id, window_start)
+            count = self._rate_windows.get(key, 0) + 1
+            self._rate_windows[key] = count
+            return count
+
+    async def count_active_runs(self, tenant_id: str) -> int:
+        async with self._lock:
+            active = {
+                RunStatus.PENDING,
+                RunStatus.RUNNING,
+                RunStatus.WAITING_APPROVAL,
+            }
+            count = 0
+            for run in self._runs.values():
+                if run.status not in active:
+                    continue
+                session = self._sessions.get(run.session_id)
+                if session is not None and session.tenant_id == tenant_id:
+                    count += 1
+            return count
+
+    async def get_tenant_usage(
+        self, tenant_id: str, usage_date: date
+    ) -> TenantUsage:
+        async with self._lock:
+            usage = self._tenant_usage.get((tenant_id, usage_date))
+            if usage is None:
+                return TenantUsage(tenant_id=tenant_id, usage_date=usage_date)
+            return copy.deepcopy(usage)
+
+    async def add_tenant_usage(
+        self,
+        tenant_id: str,
+        usage_date: date,
+        *,
+        runs_delta: int = 1,
+        tokens_delta: int = 0,
+    ) -> TenantUsage:
+        async with self._lock:
+            key = (tenant_id, usage_date)
+            usage = self._tenant_usage.get(key)
+            if usage is None:
+                usage = TenantUsage(tenant_id=tenant_id, usage_date=usage_date)
+            usage.runs_count += runs_delta
+            usage.tokens_used += tokens_delta
+            usage.updated_at = utc_now()
+            self._tenant_usage[key] = usage
+            return copy.deepcopy(usage)
 
     async def request_run_cancel(self, run_id: str) -> bool:
         async with self._lock:

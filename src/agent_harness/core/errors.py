@@ -95,6 +95,18 @@ class ConflictError(HarnessError):
     code = "CONFLICT"
 
 
+class TenantQuotaExceededError(HarnessError):
+    """Raised when a tenant exceeds a configured quota."""
+
+    code = "TENANT_QUOTA_EXCEEDED"
+
+
+class TenantRateLimitError(TenantQuotaExceededError):
+    """Raised when a tenant exceeds its request rate limit."""
+
+    code = "TENANT_RATE_LIMITED"
+
+
 class NotFoundError(HarnessError):
     """Raised when a session, run, checkpoint, or approval record does not exist."""
 

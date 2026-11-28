@@ -14,6 +14,8 @@ from agent_harness.core.errors import (
     GuardrailViolationError,
     HarnessError,
     NotFoundError,
+    TenantQuotaExceededError,
+    TenantRateLimitError,
 )
 from agent_harness.core.types import ApprovalDecision, RunStatus, Session, utc_now
 from agent_harness.server.deps import HarnessContainer, build_container
@@ -61,6 +63,58 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         await get_session_for_request(run_state.session_id, request)
         return run_state
 
+    async def rate_limit_response(tenant_id: str) -> JSONResponse | None:
+        quota = await app_container.storage.get_tenant_quota(tenant_id)
+        if quota is None or quota.max_requests_per_minute <= 0:
+            return None
+        window = utc_now().replace(second=0, microsecond=0)
+        count = await app_container.storage.increment_rate_limit(tenant_id, window)
+        if count <= quota.max_requests_per_minute:
+            return None
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": "60"},
+            content={
+                "error": {
+                    "code": "TENANT_RATE_LIMITED",
+                    "message": "tenant request rate limit exceeded",
+                    "details": {
+                        "limit": quota.max_requests_per_minute,
+                        "window_start": window.isoformat(),
+                    },
+                }
+            },
+        )
+
+    async def enforce_run_quota(tenant_id: str) -> None:
+        quota = await app_container.storage.get_tenant_quota(tenant_id)
+        if quota is None:
+            return
+        if quota.max_concurrent_runs > 0:
+            active = await app_container.storage.count_active_runs(tenant_id)
+            if active >= quota.max_concurrent_runs:
+                raise TenantQuotaExceededError(
+                    "tenant concurrent run quota exceeded",
+                    code="TENANT_CONCURRENCY_EXCEEDED",
+                    details={
+                        "limit": quota.max_concurrent_runs,
+                        "active": active,
+                    },
+                )
+        if quota.max_tokens_per_day > 0:
+            usage = await app_container.storage.get_tenant_usage(
+                tenant_id, utc_now().date()
+            )
+            if usage.tokens_used >= quota.max_tokens_per_day:
+                raise TenantQuotaExceededError(
+                    "tenant daily token quota exceeded",
+                    code="TENANT_TOKEN_QUOTA_EXCEEDED",
+                    details={
+                        "limit": quota.max_tokens_per_day,
+                        "used": usage.tokens_used,
+                    },
+                )
+
     @app.middleware("http")
     async def api_key_guard(request: Request, call_next):
         settings = app_container.settings
@@ -68,6 +122,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return await call_next(request)
         required = settings.auth_required or bool(settings.api_key)
         if not required:
+            tenant = request_tenant(request)
+            if tenant:
+                limited = await rate_limit_response(tenant)
+                if limited is not None:
+                    return limited
             return await call_next(request)
 
         provided = request.headers.get("X-API-Key", "")
@@ -150,6 +209,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
 
         request.state.principal = principal
+        limited = await rate_limit_response(str(principal["tenant_id"]))
+        if limited is not None:
+            return limited
         return await call_next(request)
 
     @app.on_event("startup")
@@ -178,6 +240,15 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def _guardrail_handler(_: Request, exc: GuardrailViolationError) -> JSONResponse:
         return JSONResponse(
             status_code=403,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+        )
+
+    @app.exception_handler(TenantQuotaExceededError)
+    async def _quota_handler(_: Request, exc: TenantQuotaExceededError) -> JSONResponse:
+        headers = {"Retry-After": "60"} if isinstance(exc, TenantRateLimitError) else None
+        return JSONResponse(
+            status_code=429,
+            headers=headers,
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
         )
 
@@ -260,7 +331,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     # --- Runs ---
     @app.post("/v1/runs")
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
-        await get_session_for_request(req.session_id, request)
+        session = await get_session_for_request(req.session_id, request)
+        await enforce_run_quota(session.tenant_id)
         run_state = await app_container.runtime.run_and_return(
             session_id=req.session_id,
             user_input=req.input,
@@ -272,7 +344,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.post("/v1/runs/stream")
     async def stream_run(req: CreateRunRequest, request: Request) -> StreamingResponse:
-        await get_session_for_request(req.session_id, request)
+        session = await get_session_for_request(req.session_id, request)
+        await enforce_run_quota(session.tenant_id)
 
         async def event_generator() -> AsyncIterator[str]:
             async for event in app_container.runtime.stream_run(

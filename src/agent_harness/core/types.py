@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -248,6 +248,44 @@ class ApiKey:
             "created_at": self.created_at.isoformat(),
             "last_used_at": self.last_used_at.isoformat() if self.last_used_at else None,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+        }
+
+
+@dataclass
+class TenantQuota:
+    """租户配额；0 表示不限制。"""
+
+    tenant_id: str
+    max_concurrent_runs: int = 0
+    max_requests_per_minute: int = 0
+    max_tokens_per_day: int = 0
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "max_concurrent_runs": self.max_concurrent_runs,
+            "max_requests_per_minute": self.max_requests_per_minute,
+            "max_tokens_per_day": self.max_tokens_per_day,
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
+class TenantUsage:
+    tenant_id: str
+    usage_date: date
+    runs_count: int = 0
+    tokens_used: int = 0
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "usage_date": self.usage_date.isoformat(),
+            "runs_count": self.runs_count,
+            "tokens_used": self.tokens_used,
+            "updated_at": self.updated_at.isoformat(),
         }
 
 

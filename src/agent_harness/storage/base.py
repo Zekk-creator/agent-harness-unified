@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date, datetime
 from typing import Any
 
 from agent_harness.core.types import (
     ApiKey,
+    TenantQuota,
+    TenantUsage,
     ApprovalDecision,
     ApprovalRequest,
     Checkpoint,
@@ -98,6 +101,39 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+
+    # --- Tenant quotas / usage / rate limiting ---
+    @abstractmethod
+    async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None: ...
+
+    @abstractmethod
+    async def set_tenant_quota(self, quota: TenantQuota) -> TenantQuota: ...
+
+    @abstractmethod
+    async def list_tenant_quotas(self) -> list[TenantQuota]: ...
+
+    @abstractmethod
+    async def increment_rate_limit(
+        self, tenant_id: str, window_start: datetime
+    ) -> int: ...
+
+    @abstractmethod
+    async def count_active_runs(self, tenant_id: str) -> int: ...
+
+    @abstractmethod
+    async def get_tenant_usage(
+        self, tenant_id: str, usage_date: date
+    ) -> TenantUsage: ...
+
+    @abstractmethod
+    async def add_tenant_usage(
+        self,
+        tenant_id: str,
+        usage_date: date,
+        *,
+        runs_delta: int = 1,
+        tokens_delta: int = 0,
+    ) -> TenantUsage: ...
 
     # --- Run cancellation ---
     @abstractmethod

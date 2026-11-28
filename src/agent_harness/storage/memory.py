@@ -475,6 +475,22 @@ class InMemoryStorage(StorageBackend):
             run.updated_at = now
             return copy.deepcopy(run)
 
+    async def renew_run_lease(
+        self, run_id: str, worker_id: str, lease_seconds: int
+    ) -> bool:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if (
+                run is None
+                or run.status != RunStatus.RUNNING
+                or run.lease_owner != worker_id
+            ):
+                return False
+            now = utc_now()
+            run.lease_expires_at = now + timedelta(seconds=lease_seconds)
+            run.updated_at = now
+            return True
+
     async def release_run_lease(self, run_id: str, worker_id: str) -> None:
         async with self._lock:
             run = self._runs.get(run_id)

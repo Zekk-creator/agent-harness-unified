@@ -16,6 +16,7 @@ from pathlib import Path
 import asyncpg
 
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
+from agent_harness.core.maintenance import MaintenanceService
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
 from agent_harness.core.errors import ApprovalExpiredError, ConcurrencyConflictError
@@ -261,6 +262,14 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed.run_id, pending.run_id)
         self.assertEqual(claimed.lease_owner, "worker-a")
+        self.assertTrue(
+            await self.storage.renew_run_lease(pending.run_id, "worker-a", 120)
+        )
+        renewed = await self.storage.get_run(pending.run_id)
+        self.assertGreater(renewed.lease_expires_at, claimed.lease_expires_at)
+        self.assertFalse(
+            await self.storage.renew_run_lease(pending.run_id, "worker-b", 120)
+        )
         self.assertIsNone(await self.storage.claim_pending_run("worker-b", 30))
         await self.storage.release_run_lease(pending.run_id, "worker-a")
         released = await self.storage.get_run(pending.run_id)
@@ -343,6 +352,53 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(await self.storage.count_sessions_before(cutoff), 1)
         self.assertGreaterEqual(await self.storage.purge_sessions_before(cutoff), 1)
         self.assertIsNone(await self.storage.get_session(old.session_id))
+
+
+    async def test_maintenance_cleans_records(self) -> None:
+        now = utc_now()
+        old = now - timedelta(days=3)
+        await self.storage.create_idempotency_record(
+            IdempotencyRecord(
+                idempotency_key="maint-old",
+                tenant_id="acme",
+                scope="run.create",
+                request_hash="h",
+                run_id="run-maint",
+                created_at=old,
+            )
+        )
+        queued = await self.storage.create_session(Session(title="maint"))
+        maint_run = await self.storage.create_run(
+            RunState(session_id=queued.session_id, status=RunStatus.RUNNING)
+        )
+        await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=maint_run.run_id,
+                session_id=queued.session_id,
+                step=1,
+                tool_call_id="c-maint",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+                expires_at=now - timedelta(seconds=1),
+            )
+        )
+        service = MaintenanceService(
+            self.storage,
+            interval_seconds=60,
+            idempotency_ttl_seconds=86400,
+            rate_limit_window_retention_seconds=3600,
+            approval_escalation_seconds=0,
+        )
+        result = await service.run_once()
+        self.assertEqual(result["idempotency"], 1)
+        self.assertEqual(result["approvals"], 1)
+        self.assertIsNone(
+            await self.storage.get_idempotency_record(
+                "acme", "run.create", "maint-old"
+            )
+        )
 
 
 if __name__ == "__main__":

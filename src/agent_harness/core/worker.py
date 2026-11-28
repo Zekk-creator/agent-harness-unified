@@ -24,12 +24,18 @@ class RunWorker:
         worker_id: str | None = None,
         poll_interval: float = 0.5,
         lease_seconds: int = 300,
+        heartbeat_interval_seconds: float = 0.0,
     ) -> None:
         self.runtime = runtime
         self.storage = storage
         self.worker_id = worker_id or new_id("worker")
         self.poll_interval = poll_interval
         self.lease_seconds = lease_seconds
+        self.heartbeat_interval_seconds = (
+            heartbeat_interval_seconds
+            if heartbeat_interval_seconds > 0
+            else max(5.0, lease_seconds / 3.0)
+        )
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -71,6 +77,9 @@ class RunWorker:
             pass
 
     async def _execute(self, run_state: RunState) -> None:
+        heartbeat_task = asyncio.create_task(
+            self._heartbeat(run_state.run_id), name=f"{self.worker_id}-heartbeat"
+        )
         try:
             async for _ in self.runtime.stream_existing_run(run_id=run_state.run_id):
                 pass
@@ -89,7 +98,28 @@ class RunWorker:
             except Exception:
                 logger.exception("worker failed to mark run %s failed", run_state.run_id)
         finally:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
             try:
                 await self.storage.release_run_lease(run_state.run_id, self.worker_id)
             except Exception:
                 logger.warning("worker failed to release lease for %s", run_state.run_id)
+
+    async def _heartbeat(self, run_id: str) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_interval_seconds)
+            try:
+                renewed = await self.storage.renew_run_lease(
+                    run_id, self.worker_id, self.lease_seconds
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("worker %s failed to renew lease for %s", self.worker_id, run_id)
+                return
+            if not renewed:
+                logger.warning("worker %s lost lease for %s", self.worker_id, run_id)
+                return

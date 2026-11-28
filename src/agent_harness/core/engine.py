@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import timedelta
 from dataclasses import replace
@@ -22,6 +23,7 @@ from agent_harness.core.errors import (
     RunCancelledError,
 )
 from agent_harness.core.metrics import METRICS
+from agent_harness.core.notifications import WebhookNotifier
 from agent_harness.core.middleware import (
     Middleware,
     MiddlewareContext,
@@ -77,6 +79,7 @@ class AgentRuntime:
         pii_sanitizer: PIISanitizer | None = None,
         vault_cipher: VaultCipher | None = None,
         otel_tracer: Any | None = None,
+        notifier: WebhookNotifier | None = None,
     ) -> None:
         self.provider = provider
         self.storage = storage
@@ -119,6 +122,8 @@ class AgentRuntime:
                 else []
             )
         )
+        self.notifier = notifier
+        self._notification_tasks: set[asyncio.Task[Any]] = set()
         self.tracer = Tracer(self.storage, otel_tracer=otel_tracer)
         self.tool_registry.register_system(create_artifact_tool(self.storage))
 
@@ -357,6 +362,7 @@ class AgentRuntime:
                     code="APPROVAL_PENDING",
                 )
             approval = await self.storage.decide_approval(target_approval_id, decision)
+            self._notify("approval.decided", approval.to_dict())
 
         approved_ids: set[str] = set()
         pending_calls = list(run_state.pending_tool_calls)
@@ -871,6 +877,7 @@ class AgentRuntime:
                     "harness_approvals_total",
                     {"status": approval.status.value},
                 )
+                self._notify("approval.required", approval.to_dict())
 
                 run_state.status = RunStatus.WAITING_APPROVAL
                 run_state.pending_tool_calls = tool_calls[idx:]
@@ -1163,6 +1170,19 @@ class AgentRuntime:
         await self.storage.save_session_vault(
             session_id, self.vault_cipher.encrypt(vault.to_dict())
         )
+
+    def _notify(self, event: str, payload: dict[str, Any]) -> None:
+        if self.notifier is None or not self.notifier.enabled:
+            return
+        task = asyncio.create_task(self.notifier.notify(event, payload))
+        self._notification_tasks.add(task)
+        task.add_done_callback(self._notification_tasks.discard)
+
+    async def flush_notifications(self) -> None:
+        if self._notification_tasks:
+            await asyncio.gather(
+                *list(self._notification_tasks), return_exceptions=True
+            )
 
     def _load_vault(self, session: Session | None) -> PIIVault:
         if session is None:

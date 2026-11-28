@@ -998,6 +998,27 @@ class PostgresStorage(StorageBackend):
             )
         return self._row_to_run(row) if row is not None else None
 
+    async def renew_run_lease(
+        self, run_id: str, worker_id: str, lease_seconds: int
+    ) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE harness_runs
+                SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+                    updated_at = NOW()
+                WHERE run_id = $1
+                  AND lease_owner = $2
+                  AND status = 'running'
+                RETURNING run_id
+                """,
+                run_id,
+                worker_id,
+                lease_seconds,
+            )
+        return updated is not None
+
     async def release_run_lease(self, run_id: str, worker_id: str) -> None:
         pool = self._require_pool()
         async with pool.acquire() as conn:

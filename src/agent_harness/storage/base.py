@@ -151,6 +151,11 @@ class StorageBackend(ABC):
     ) -> RunState | None: ...
 
     @abstractmethod
+    async def renew_run_lease(
+        self, run_id: str, worker_id: str, lease_seconds: int
+    ) -> bool: ...
+
+    @abstractmethod
     async def release_run_lease(self, run_id: str, worker_id: str) -> None: ...
 
     # --- API idempotency ---

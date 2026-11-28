@@ -132,6 +132,14 @@ class HarnessSettings:
     worker_enabled: bool = True
     worker_poll_interval: float = 0.5
     worker_lease_seconds: int = 300
+    worker_heartbeat_interval_seconds: float = 0.0
+    maintenance_enabled: bool = True
+    maintenance_interval_seconds: int = 60
+    idempotency_ttl_seconds: int = 86400
+    rate_limit_window_retention_seconds: int = 3600
+    notification_webhook_url: str = ""
+    notification_webhook_token: str = ""
+    notification_timeout_seconds: float = 5.0
     provider: str = "openai_compat"
     storage_backend: str = "postgres"
     openai: OpenAICompatSettings = field(default_factory=OpenAICompatSettings)
@@ -156,6 +164,18 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         worker_enabled=_env_bool("HARNESS_WORKER_ENABLED", True),
         worker_poll_interval=_env_float("HARNESS_WORKER_POLL_INTERVAL", 0.5),
         worker_lease_seconds=_env_int("HARNESS_WORKER_LEASE_SECONDS", 300),
+        worker_heartbeat_interval_seconds=_env_float(
+            "HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS", 0.0
+        ),
+        maintenance_enabled=_env_bool("HARNESS_MAINTENANCE_ENABLED", True),
+        maintenance_interval_seconds=_env_int("HARNESS_MAINTENANCE_INTERVAL_SECONDS", 60),
+        idempotency_ttl_seconds=_env_int("HARNESS_IDEMPOTENCY_TTL_SECONDS", 86400),
+        rate_limit_window_retention_seconds=_env_int(
+            "HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS", 3600
+        ),
+        notification_webhook_url=os.getenv("HARNESS_NOTIFICATION_WEBHOOK_URL", ""),
+        notification_webhook_token=os.getenv("HARNESS_NOTIFICATION_WEBHOOK_TOKEN", ""),
+        notification_timeout_seconds=_env_float("HARNESS_NOTIFICATION_TIMEOUT_SECONDS", 5.0),
         provider=os.getenv("HARNESS_PROVIDER", "openai_compat").strip().lower(),
         storage_backend=os.getenv("HARNESS_STORAGE_BACKEND", "postgres").strip().lower(),
         openai=OpenAICompatSettings(

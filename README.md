@@ -14,6 +14,8 @@
 - **后台 Worker**：`POST /v1/runs/async` 只入队，worker 通过 DB 租约抢占 `PENDING` run，
   API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收。
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
+- **可靠性**：worker 租约 heartbeat、幂等/限流记录后台清理、审批后台过期、
+  审批创建/决策 Webhook 通知（best-effort）。
 - **指标**：`GET /metrics` 暴露 Prometheus 文本指标（HTTP、run、tool、token、配额拒绝、
   worker 抢占、幂等 replay），无第三方依赖。
 - **用户级身份**：JWT/OIDC 验签，tenant/user/roles 来自 token claims；JWT 用户只能访问
@@ -67,7 +69,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 85 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 90 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -246,6 +248,21 @@ curl http://localhost:8000/metrics
 
 `/metrics`、`/healthz`、`/readyz` 不要求 API Key；生产建议只在内网/监控网段暴露。
 指标是进程内聚合，多副本时由 Prometheus 分别抓取后汇总。
+
+## 可靠性 / 后台维护
+
+- **Worker heartbeat**：长任务执行期间按 `HARNESS_WORKER_LEASE_SECONDS / 3`
+  （或显式 `HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS`）续租；租约丢失会停止续租并记录告警日志。
+- **MaintenanceService**：默认每 60s 执行一次：
+  - 清理超过 `HARNESS_IDEMPOTENCY_TTL_SECONDS` 的幂等记录；
+  - 清理超过 `HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS` 的限流窗口；
+  - 将过期审批置为 `expired`、按 `HARNESS_APPROVAL_ESCALATION_SECONDS` 标记升级。
+- **审批通知**：配置 `HARNESS_NOTIFICATION_WEBHOOK_URL` 后，
+  `approval.required` / `approval.decided` 会 POST JSON 到外部 Webhook：
+  ```json
+  {"event":"approval.required","timestamp":"...","payload":{...}}
+  ```
+  Webhook 失败只记录日志，不阻塞审批或 run。
 
 ## OTel Tracing / Prometheus 告警栈
 
@@ -494,6 +511,7 @@ uv run ruff check src tests
   `HARNESS_WORKER_LEASE_SECONDS` 设大或后续补 heartbeat。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
+- Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
 - 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。

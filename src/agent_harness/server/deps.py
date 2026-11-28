@@ -8,6 +8,8 @@ from typing import Any
 from agent_harness.config import HarnessSettings, load_settings
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.worker import RunWorker
+from agent_harness.core.maintenance import MaintenanceService
+from agent_harness.core.notifications import WebhookNotifier
 from agent_harness.core.otel import get_otel_tracer, setup_otel
 from agent_harness.core.middleware import (
     AuditLogMiddleware,
@@ -33,6 +35,7 @@ class HarnessContainer:
     tool_registry: ToolRegistry
     runtime: AgentRuntime
     worker: RunWorker | None = None
+    maintenance: MaintenanceService | None = None
     otel_provider: Any | None = None
     otel_tracer: Any | None = None
 
@@ -44,13 +47,33 @@ class HarnessContainer:
                 self.storage,
                 poll_interval=self.settings.worker_poll_interval,
                 lease_seconds=self.settings.worker_lease_seconds,
+                heartbeat_interval_seconds=(
+                    self.settings.worker_heartbeat_interval_seconds
+                ),
             )
             await self.worker.start()
+        if self.settings.maintenance_enabled:
+            self.maintenance = MaintenanceService(
+                self.storage,
+                interval_seconds=self.settings.maintenance_interval_seconds,
+                idempotency_ttl_seconds=self.settings.idempotency_ttl_seconds,
+                rate_limit_window_retention_seconds=(
+                    self.settings.rate_limit_window_retention_seconds
+                ),
+                approval_escalation_seconds=(
+                    self.settings.runtime.approval_escalation_seconds
+                ),
+            )
+            await self.maintenance.start()
 
     async def shutdown(self) -> None:
         if self.worker is not None:
             await self.worker.stop()
             self.worker = None
+        if self.maintenance is not None:
+            await self.maintenance.stop()
+            self.maintenance = None
+        await self.runtime.flush_notifications()
         if self.otel_provider is not None:
             self.otel_provider.shutdown()
             self.otel_provider = None
@@ -105,6 +128,15 @@ def build_container(
 
     otel_provider = setup_otel(cfg.otel)
     otel_tracer = get_otel_tracer() if otel_provider is not None else None
+    notifier = (
+        WebhookNotifier(
+            cfg.notification_webhook_url,
+            cfg.notification_webhook_token,
+            cfg.notification_timeout_seconds,
+        )
+        if cfg.notification_webhook_url
+        else None
+    )
     runtime = AgentRuntime(
         provider=provider,
         storage=storage,
@@ -112,6 +144,7 @@ def build_container(
         runtime_settings=cfg.runtime,
         middlewares=middlewares,
         otel_tracer=otel_tracer,
+        notifier=notifier,
     )
     return HarnessContainer(
         settings=cfg,

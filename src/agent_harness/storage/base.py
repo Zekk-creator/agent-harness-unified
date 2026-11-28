@@ -92,6 +92,11 @@ class StorageBackend(ABC):
     async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]: ...
 
     @abstractmethod
+    async def expire_pending_approvals(
+        self, now: datetime, escalation_seconds: int = 0
+    ) -> int: ...
+
+    @abstractmethod
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
     ) -> ApprovalRequest: ...

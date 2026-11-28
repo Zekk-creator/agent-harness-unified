@@ -50,6 +50,18 @@ class GuardrailViolationError(HarnessError):
     code = "GUARDRAIL_VIOLATION"
 
 
+class ApprovalSelfReviewError(HarnessError):
+    """Raised when a requester attempts to approve their own request."""
+
+    code = "APPROVAL_SELF_REVIEW"
+
+
+class ApprovalExpiredError(HarnessError):
+    """Raised when an approval decision arrives after its deadline."""
+
+    code = "APPROVAL_EXPIRED"
+
+
 class RunCancelledError(HarnessError):
     """Raised when an operator requests cancellation of a running run."""
 

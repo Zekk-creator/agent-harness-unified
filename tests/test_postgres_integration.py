@@ -16,9 +16,10 @@ from pathlib import Path
 import asyncpg
 
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
-from agent_harness.core.errors import ConcurrencyConflictError
+from agent_harness.core.errors import ApprovalExpiredError, ConcurrencyConflictError
 from agent_harness.core.types import (
     ApiKey,
+    ApprovalDecision,
     ApprovalRequest,
     IdempotencyRecord,
     ApprovalStatus,
@@ -168,6 +169,46 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         await self.storage.revoke_api_key(api_key.key_id)
         revoked = await self.storage.get_api_key_by_hash(hash_api_key(raw_key))
         self.assertFalse(revoked.active)
+
+        now = utc_now()
+        expired_approval = await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=run.run_id,
+                session_id=session.session_id,
+                step=2,
+                tool_call_id="call-expired",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+                expires_at=now - timedelta(seconds=1),
+            )
+        )
+        with self.assertRaises(ApprovalExpiredError):
+            await self.storage.decide_approval(
+                expired_approval.approval_id,
+                ApprovalDecision(approved=True, reviewer="u2"),
+            )
+        expired_loaded = await self.storage.get_approval(expired_approval.approval_id)
+        self.assertEqual(expired_loaded.status, ApprovalStatus.EXPIRED)
+
+        escalation_approval = await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=run.run_id,
+                session_id=session.session_id,
+                step=3,
+                tool_call_id="call-escalate",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+                created_at=now - timedelta(seconds=120),
+                expires_at=now + timedelta(hours=1),
+            )
+        )
+        await self.storage.expire_pending_approvals(now, 60)
+        escalated = await self.storage.get_approval(escalation_approval.approval_id)
+        self.assertIsNotNone(escalated.escalated_at)
 
         quota = TenantQuota(
             tenant_id="acme",

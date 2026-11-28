@@ -15,6 +15,8 @@ from agent_harness.core.api_keys import hash_api_key
 from agent_harness.core.auth import JWTVerificationError, JWTVerifier
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.errors import (
+    ApprovalExpiredError,
+    ApprovalSelfReviewError,
     ConcurrencyConflictError,
     GuardrailViolationError,
     HarnessError,
@@ -24,6 +26,7 @@ from agent_harness.core.errors import (
 )
 from agent_harness.core.types import (
     ApprovalDecision,
+    ApprovalStatus,
     IdempotencyRecord,
     RunState,
     RunStatus,
@@ -66,6 +69,30 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             and app_container.settings.jwt.admin_role in principal.get("roles", ())
         )
 
+    def principal_can_review(principal: dict[str, Any] | None) -> bool:
+        if principal is None:
+            return False
+        roles = principal.get("roles", ())
+        return (
+            app_container.settings.jwt.admin_role in roles
+            or app_container.settings.runtime.approval_approver_role in roles
+        )
+
+    def resolve_reviewer(approval, request: Request, requested: str) -> str:
+        principal = request_principal(request)
+        if principal is not None and principal.get("auth_type") == "jwt":
+            reviewer = str(principal["user_id"])
+            if (
+                approval.requester_id
+                and approval.requester_id == reviewer
+                and not principal_is_admin(principal)
+            ):
+                raise ApprovalSelfReviewError(
+                    "requester cannot approve their own request"
+                )
+            return reviewer
+        return requested
+
     def request_tenant(request: Request) -> str | None:
         principal = request_principal(request)
         if principal:
@@ -84,7 +111,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if (
             principal is not None
             and principal.get("auth_type") == "jwt"
-            and not principal_is_admin(principal)
+            and not principal_can_review(principal)
             and session.user_id != principal.get("user_id")
         ):
             raise NotFoundError(f"Session '{session_id}' not found")
@@ -448,6 +475,24 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
         )
 
+    @app.exception_handler(ApprovalSelfReviewError)
+    async def _approval_self_review_handler(
+        _: Request, exc: ApprovalSelfReviewError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+        )
+
+    @app.exception_handler(ApprovalExpiredError)
+    async def _approval_expired_handler(
+        _: Request, exc: ApprovalExpiredError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=410,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+        )
+
     @app.exception_handler(TenantQuotaExceededError)
     async def _quota_handler(_: Request, exc: TenantQuotaExceededError) -> JSONResponse:
         headers = {"Retry-After": "60"} if isinstance(exc, TenantRateLimitError) else None
@@ -680,10 +725,17 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def resume_run(
         run_id: str, req: ResumeRunRequest, request: Request
     ) -> dict[str, Any]:
-        await get_run_for_request(run_id, request)
+        run_state = await get_run_for_request(run_id, request)
+        reviewer = req.reviewer
+        if req.approved is not None:
+            target_approval_id = req.approval_id or run_state.pending_approval_id
+            if target_approval_id:
+                approval = await app_container.storage.get_approval(target_approval_id)
+                if approval is not None:
+                    reviewer = resolve_reviewer(approval, request, req.reviewer)
         decision = (
             ApprovalDecision(
-                approved=req.approved, reviewer=req.reviewer, comment=req.comment
+                approved=req.approved, reviewer=reviewer, comment=req.comment
             )
             if req.approved is not None
             else None
@@ -746,6 +798,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if run_id is not None:
             await get_run_for_request(run_id, request)
+        await app_container.storage.expire_pending_approvals(
+            utc_now(), app_container.settings.runtime.approval_escalation_seconds
+        )
         items = await app_container.storage.list_approvals(run_id=run_id)
         tenant = request_tenant(request)
         if tenant:
@@ -763,17 +818,26 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def decide_approval(
         approval_id: str, req: DecideApprovalRequest, request: Request
     ) -> dict[str, Any]:
+        await app_container.storage.expire_pending_approvals(
+            utc_now(), app_container.settings.runtime.approval_escalation_seconds
+        )
         approval = await app_container.storage.get_approval(approval_id)
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
+        if approval.status == ApprovalStatus.EXPIRED:
+            raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
         await get_run_for_request(approval.run_id, request)
+        reviewer = resolve_reviewer(approval, request, req.reviewer)
         updated = await app_container.storage.decide_approval(
             approval_id,
             ApprovalDecision(
                 approved=req.approved,
-                reviewer=req.reviewer,
+                reviewer=reviewer,
                 comment=req.comment,
             ),
+        )
+        METRICS.inc(
+            "harness_approvals_total", {"status": updated.status.value}
         )
         return updated.to_dict()
 

@@ -341,6 +341,7 @@ def doctor() -> None:
         "Vault Encryption", "enabled" if settings.runtime.secret_key else "disabled"
     )
     table.add_row("HITL High-Risk Gate", str(settings.runtime.require_approval_for_high_risk))
+    table.add_row("Approval Timeout", f"{settings.runtime.approval_timeout_seconds}s")
     console.print(table)
 
 

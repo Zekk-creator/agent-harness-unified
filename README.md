@@ -18,6 +18,8 @@
   worker 抢占、幂等 replay），无第三方依赖。
 - **用户级身份**：JWT/OIDC 验签，tenant/user/roles 来自 token claims；JWT 用户只能访问
   自己的会话，admin 角色可跨用户；可用 HS256 secret 或 OIDC JWKS。
+- **审批流**：记录申请人/审批人，禁止自审，支持审批超时（`410 APPROVAL_EXPIRED`）
+  与升级标记；`approver`/`admin` 角色可跨用户处理审批。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -44,7 +46,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引 / 013 审批流
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -60,7 +62,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 72 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 75 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -262,6 +264,22 @@ harness purge --older-than-days 30 --dry-run
 harness purge --older-than-days 30 --tenant acme
 ```
 
+## 审批流
+
+高危工具触发 HITL 后，审批记录包含：
+
+- `requester_id`：发起人（来自 session user）；
+- `reviewer`：实际审批人（JWT 模式下来自 token，不信任 body）；
+- `expires_at`：超过 `HARNESS_APPROVAL_TIMEOUT_SECONDS`（默认 3600s）后过期；
+- `escalated_at`：超过 `HARNESS_APPROVAL_ESCALATION_SECONDS` 后标记升级（默认关闭）。
+
+行为：
+
+- 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（admin 可覆盖）；
+- 审批过期后 decide/resume → `410 APPROVAL_EXPIRED`；
+- `approver`（`HARNESS_APPROVAL_APPROVER_ROLE`）和 `admin` 可跨用户读取/处理审批；
+- 审批列表在读取时惰性过期/升级；尚未做独立后台 sweeper 和外部通知。
+
 ## 认证与租户隔离
 
 推荐启用 **按租户签发的 DB API Key**：
@@ -397,3 +415,4 @@ uv run ruff check src tests
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
+- 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。

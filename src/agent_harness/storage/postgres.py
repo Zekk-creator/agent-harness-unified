@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_harness.core.errors import (
+    ApprovalExpiredError,
     ConcurrencyConflictError,
     ConflictError,
     HarnessError,
@@ -1062,9 +1063,9 @@ class PostgresStorage(StorageBackend):
                 INSERT INTO harness_approvals (
                     approval_id, run_id, session_id, step, tool_call_id, tool_name,
                     arguments_json, risk_level, reason, status, reviewer, review_comment,
-                    created_at, decided_at
+                    created_at, decided_at, requester_id, expires_at, escalated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 """,
                 approval.approval_id,
                 approval.run_id,
@@ -1080,6 +1081,9 @@ class PostgresStorage(StorageBackend):
                 approval.review_comment,
                 approval.created_at,
                 approval.decided_at,
+                approval.requester_id,
+                approval.expires_at,
+                approval.escalated_at,
             )
         return approval
 
@@ -1090,7 +1094,7 @@ class PostgresStorage(StorageBackend):
                 """
                 SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
                        arguments_json, risk_level, reason, status, reviewer, review_comment,
-                       created_at, decided_at
+                       created_at, decided_at, requester_id, expires_at, escalated_at
                 FROM harness_approvals
                 WHERE approval_id = $1
                 """,
@@ -1106,7 +1110,7 @@ class PostgresStorage(StorageBackend):
                     """
                     SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
                            arguments_json, risk_level, reason, status, reviewer, review_comment,
-                           created_at, decided_at
+                           created_at, decided_at, requester_id, expires_at, escalated_at
                     FROM harness_approvals
                     WHERE run_id = $1
                     ORDER BY created_at ASC
@@ -1118,12 +1122,45 @@ class PostgresStorage(StorageBackend):
                     """
                     SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
                            arguments_json, risk_level, reason, status, reviewer, review_comment,
-                           created_at, decided_at
+                           created_at, decided_at, requester_id, expires_at, escalated_at
                     FROM harness_approvals
                     ORDER BY created_at ASC
                     """
                 )
         return [self._row_to_approval(r) for r in rows]
+
+    async def expire_pending_approvals(
+        self, now: datetime, escalation_seconds: int = 0
+    ) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            expired = await conn.fetchval(
+                """
+                WITH updated AS (
+                    UPDATE harness_approvals
+                    SET status = 'expired', decided_at = $1
+                    WHERE status = 'pending'
+                      AND expires_at IS NOT NULL
+                      AND expires_at <= $1
+                    RETURNING 1
+                )
+                SELECT COUNT(*) FROM updated
+                """,
+                now,
+            )
+            if escalation_seconds > 0:
+                await conn.execute(
+                    """
+                    UPDATE harness_approvals
+                    SET escalated_at = $1
+                    WHERE status = 'pending'
+                      AND escalated_at IS NULL
+                      AND created_at <= $1::timestamptz - ($2 * INTERVAL '1 second')
+                    """,
+                    now,
+                    escalation_seconds,
+                )
+        return int(expired)
 
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
@@ -1132,6 +1169,24 @@ class PostgresStorage(StorageBackend):
         new_status = ApprovalStatus.APPROVED.value if decision.approved else ApprovalStatus.REJECTED.value
         now = utc_now()
         async with pool.acquire() as conn:
+            existing = await self.get_approval(approval_id)
+            if existing is None:
+                raise NotFoundError(f"Approval '{approval_id}' not found")
+            if (
+                existing.status == ApprovalStatus.PENDING
+                and existing.expires_at is not None
+                and existing.expires_at <= now
+            ):
+                await conn.execute(
+                    """
+                    UPDATE harness_approvals
+                    SET status = 'expired', decided_at = $2
+                    WHERE approval_id = $1 AND status = 'pending'
+                    """,
+                    approval_id,
+                    now,
+                )
+                raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
             row = await conn.fetchrow(
                 """
                 UPDATE harness_approvals
@@ -1142,7 +1197,7 @@ class PostgresStorage(StorageBackend):
                 WHERE approval_id = $1 AND status = 'pending'
                 RETURNING approval_id, run_id, session_id, step, tool_call_id, tool_name,
                           arguments_json, risk_level, reason, status, reviewer, review_comment,
-                          created_at, decided_at
+                          created_at, decided_at, requester_id, expires_at, escalated_at
                 """,
                 approval_id,
                 new_status,
@@ -1288,6 +1343,9 @@ class PostgresStorage(StorageBackend):
             arguments=_decode_jsonb(row["arguments_json"], {}),
             risk_level=RiskLevel(row["risk_level"]),
             reason=row["reason"],
+            requester_id=row["requester_id"],
+            expires_at=row["expires_at"],
+            escalated_at=row["escalated_at"],
             status=ApprovalStatus(row["status"]),
             reviewer=row["reviewer"],
             review_comment=row["review_comment"],

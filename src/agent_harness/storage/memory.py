@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from agent_harness.core.errors import (
+    ApprovalExpiredError,
     ConcurrencyConflictError,
     ConflictError,
     NotFoundError,
@@ -513,6 +514,27 @@ class InMemoryStorage(StorageBackend):
             items.sort(key=lambda a: a.created_at)
             return [copy.deepcopy(a) for a in items]
 
+    async def expire_pending_approvals(
+        self, now: datetime, escalation_seconds: int = 0
+    ) -> int:
+        async with self._lock:
+            expired = 0
+            for item in self._approvals.values():
+                if item.status != ApprovalStatus.PENDING:
+                    continue
+                if item.expires_at is not None and item.expires_at <= now:
+                    item.status = ApprovalStatus.EXPIRED
+                    item.decided_at = now
+                    expired += 1
+                    continue
+                if (
+                    escalation_seconds > 0
+                    and item.escalated_at is None
+                    and item.created_at + timedelta(seconds=escalation_seconds) <= now
+                ):
+                    item.escalated_at = now
+            return expired
+
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
     ) -> ApprovalRequest:
@@ -520,6 +542,11 @@ class InMemoryStorage(StorageBackend):
             item = self._approvals.get(approval_id)
             if item is None:
                 raise NotFoundError(f"Approval '{approval_id}' not found")
+            now = utc_now()
+            if item.status == ApprovalStatus.PENDING and item.expires_at and item.expires_at <= now:
+                item.status = ApprovalStatus.EXPIRED
+                item.decided_at = now
+                raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
             if item.status != ApprovalStatus.PENDING:
                 raise ConcurrencyConflictError(
                     f"Approval '{approval_id}' already decided with status '{item.status.value}'"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import timedelta
 from dataclasses import replace
 import hashlib
 import json
@@ -13,6 +14,7 @@ from typing import Any, AsyncIterator
 from agent_harness.config import RuntimeSettings
 from agent_harness.core.context import ContextManager, ContextSnapshot
 from agent_harness.core.errors import (
+    ApprovalExpiredError,
     BudgetExceededError,
     HarnessError,
     LoopDetectedError,
@@ -315,6 +317,15 @@ class AgentRuntime:
         approval = await self.storage.get_approval(target_approval_id)
         if approval is None:
             raise NotFoundError(f"Approval '{target_approval_id}' not found")
+        if approval.status == ApprovalStatus.EXPIRED:
+            raise ApprovalExpiredError(
+                f"Approval '{target_approval_id}' has expired"
+            )
+        if approval.status == ApprovalStatus.CANCELLED:
+            raise HarnessError(
+                f"Approval '{target_approval_id}' has been cancelled",
+                code="APPROVAL_CANCELLED",
+            )
 
         if approval.status == ApprovalStatus.PENDING:
             if decision is None:
@@ -825,8 +836,18 @@ class AgentRuntime:
                     arguments=tool_call.arguments,
                     risk_level=risk,
                     reason=f"Tool '{tool_call.name}' ({risk.value} risk) requires operator approval.",
+                    requester_id=tool_context.user_id,
+                    expires_at=(
+                        utc_now() + timedelta(seconds=self.settings.approval_timeout_seconds)
+                        if self.settings.approval_timeout_seconds > 0
+                        else None
+                    ),
                 )
                 await self.storage.create_approval(approval)
+                METRICS.inc(
+                    "harness_approvals_total",
+                    {"status": approval.status.value},
+                )
 
                 run_state.status = RunStatus.WAITING_APPROVAL
                 run_state.pending_tool_calls = tool_calls[idx:]

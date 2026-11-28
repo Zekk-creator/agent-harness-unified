@@ -73,6 +73,9 @@ class RuntimeSettings:
     enable_pii_redaction: bool = True
     enable_summary_compaction: bool = True
     require_approval_for_high_risk: bool = True
+    approval_timeout_seconds: int = 3600
+    approval_escalation_seconds: int = 0
+    approval_approver_role: str = "approver"
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,9 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             require_approval_for_high_risk=_env_bool(
                 "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True
             ),
+            approval_timeout_seconds=_env_int("HARNESS_APPROVAL_TIMEOUT_SECONDS", 3600),
+            approval_escalation_seconds=_env_int("HARNESS_APPROVAL_ESCALATION_SECONDS", 0),
+            approval_approver_role=os.getenv("HARNESS_APPROVAL_APPROVER_ROLE", "approver"),
         ),
         jwt=JWTSettings(
             enabled=_env_bool("HARNESS_JWT_ENABLED", False),

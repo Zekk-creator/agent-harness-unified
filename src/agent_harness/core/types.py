@@ -50,6 +50,7 @@ class ApprovalStatus(str, Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+    EXPIRED = "expired"
 
 
 @dataclass
@@ -354,6 +355,9 @@ class ApprovalRequest:
     arguments: dict[str, Any]
     risk_level: RiskLevel
     reason: str = ""
+    requester_id: str = ""
+    expires_at: datetime | None = None
+    escalated_at: datetime | None = None
     approval_id: str = field(default_factory=lambda: new_id("appr"))
     status: ApprovalStatus = ApprovalStatus.PENDING
     reviewer: str | None = None
@@ -372,10 +376,13 @@ class ApprovalRequest:
             "arguments": self.arguments,
             "risk_level": self.risk_level.value,
             "reason": self.reason,
+            "requester_id": self.requester_id,
             "status": self.status.value,
             "reviewer": self.reviewer,
             "review_comment": self.review_comment,
             "created_at": self.created_at.isoformat(),
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "escalated_at": self.escalated_at.isoformat() if self.escalated_at else None,
             "decided_at": self.decided_at.isoformat() if self.decided_at else None,
         }
 

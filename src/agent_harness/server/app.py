@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from agent_harness.core.api_keys import hash_api_key
+from agent_harness.core.auth import JWTVerificationError, JWTVerifier
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.errors import (
     ConcurrencyConflictError,
@@ -49,9 +50,21 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     )
     app_container = container or build_container()
     app.state.container = app_container
+    jwt_verifier = (
+        JWTVerifier(app_container.settings.jwt)
+        if app_container.settings.jwt.enabled
+        else None
+    )
+    app.state.jwt_verifier = jwt_verifier
 
     def request_principal(request: Request) -> dict[str, Any] | None:
         return getattr(request.state, "principal", None)
+
+    def principal_is_admin(principal: dict[str, Any] | None) -> bool:
+        return bool(
+            principal
+            and app_container.settings.jwt.admin_role in principal.get("roles", ())
+        )
 
     def request_tenant(request: Request) -> str | None:
         principal = request_principal(request)
@@ -66,6 +79,14 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         tenant = request_tenant(request)
         if tenant and session.tenant_id != tenant:
             # 不区分“不存在”和“无权限”，避免租户探测
+            raise NotFoundError(f"Session '{session_id}' not found")
+        principal = request_principal(request)
+        if (
+            principal is not None
+            and principal.get("auth_type") == "jwt"
+            and not principal_is_admin(principal)
+            and session.user_id != principal.get("user_id")
+        ):
             raise NotFoundError(f"Session '{session_id}' not found")
         return session
 
@@ -252,7 +273,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         settings = app_container.settings
         if not request.url.path.startswith("/v1"):
             return await call_next(request)
-        required = settings.auth_required or bool(settings.api_key)
+        required = (
+            settings.auth_required or bool(settings.api_key) or jwt_verifier is not None
+        )
         if not required:
             tenant = request_tenant(request)
             if tenant:
@@ -264,7 +287,31 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         provided = request.headers.get("X-API-Key", "")
         principal: dict[str, Any] | None = None
 
-        if provided:
+        authorization = request.headers.get("Authorization", "")
+        bearer = (
+            authorization[7:].strip()
+            if authorization.lower().startswith("bearer ")
+            else ""
+        )
+        if jwt_verifier is not None and bearer:
+            try:
+                principal = jwt_verifier.verify(bearer)
+            except JWTVerificationError as exc:
+                METRICS.inc(
+                    "harness_auth_failures_total", {"method": "jwt"}
+                )
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "code": "UNAUTHORIZED",
+                            "message": "invalid bearer token",
+                            "details": {"reason": str(exc)},
+                        }
+                    },
+                )
+
+        if principal is None and provided:
             stored = await app_container.storage.get_api_key_by_hash(
                 hash_api_key(provided)
             )
@@ -275,8 +322,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             ):
                 principal = {
                     "tenant_id": stored.tenant_id,
+                    "user_id": None,
                     "roles": tuple(stored.roles),
                     "key_id": stored.key_id,
+                    "auth_type": "api_key",
                     "legacy": False,
                 }
                 try:
@@ -310,8 +359,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
             principal = {
                 "tenant_id": tenant,
+                "user_id": None,
                 "roles": roles,
                 "key_id": "legacy",
+                "auth_type": "legacy",
                 "legacy": True,
             }
 
@@ -437,6 +488,19 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         )
 
     # --- Tools ---
+    @app.get("/v1/auth/me")
+    async def auth_me(request: Request) -> dict[str, Any]:
+        principal = request_principal(request)
+        if principal is None:
+            raise HarnessError("not authenticated", code="UNAUTHORIZED")
+        return {
+            "tenant_id": principal.get("tenant_id"),
+            "user_id": principal.get("user_id"),
+            "roles": list(principal.get("roles", ())),
+            "auth_type": principal.get("auth_type"),
+            "key_id": principal.get("key_id"),
+        }
+
     @app.get("/v1/tools")
     async def list_tools() -> dict[str, Any]:
         return {
@@ -447,11 +511,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.post("/v1/sessions", status_code=201)
     async def create_session(req: CreateSessionRequest, request: Request) -> dict[str, Any]:
         principal = request_principal(request)
-        if principal is not None and not principal.get("legacy"):
+        if principal is not None and principal.get("auth_type") == "jwt":
+            user_id = str(principal["user_id"])
+            user_roles = tuple(principal.get("roles", ()))
+        elif principal is not None and not principal.get("legacy"):
             # DB API Key 的角色由密钥本身决定，忽略可伪造的 X-User-Roles
+            user_id = request.headers.get("X-User-Id") or req.user_id
             user_roles = tuple(principal.get("roles", ()))
         else:
             roles_header = request.headers.get("X-User-Roles")
+            user_id = request.headers.get("X-User-Id") or req.user_id
             user_roles = (
                 tuple(part.strip() for part in roles_header.split(",") if part.strip())
                 if roles_header
@@ -459,7 +528,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         session = Session(
             tenant_id=request_tenant(request) or req.tenant_id,
-            user_id=request.headers.get("X-User-Id") or req.user_id,
+            user_id=user_id,
             title=req.title,
             system_prompt=req.system_prompt,
             allowed_tools=req.allowed_tools,
@@ -476,6 +545,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         user_id: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
+        principal = request_principal(request)
+        if (
+            principal is not None
+            and principal.get("auth_type") == "jwt"
+            and not principal_is_admin(principal)
+        ):
+            user_id = str(principal["user_id"])
         sessions = await app_container.storage.list_sessions(
             tenant_id=request_tenant(request) or tenant_id,
             user_id=user_id,

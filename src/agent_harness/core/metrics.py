@@ -25,6 +25,7 @@ DEFAULT_BUCKETS = (
 
 _HELP = {
     "harness_http_requests_total": "Total HTTP requests.",
+    "harness_auth_failures_total": "Authentication failures by method.",
     "harness_http_request_duration_seconds": "HTTP request duration in seconds.",
     "harness_runs_total": "Total agent runs by terminal status.",
     "harness_run_duration_seconds": "Agent run wall-clock duration in seconds.",

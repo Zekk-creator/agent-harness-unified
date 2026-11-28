@@ -76,6 +76,21 @@ class RuntimeSettings:
 
 
 @dataclass(frozen=True)
+class JWTSettings:
+    enabled: bool = False
+    secret: str = ""
+    algorithm: str = "HS256"
+    issuer: str | None = None
+    audience: str | None = None
+    jwks_url: str = ""
+    tenant_claim: str = "tenant_id"
+    user_claim: str = "sub"
+    roles_claim: str = "roles"
+    admin_role: str = "admin"
+    leeway_seconds: int = 30
+
+
+@dataclass(frozen=True)
 class HarnessSettings:
     env: str = "development"
     log_level: str = "INFO"
@@ -91,6 +106,7 @@ class HarnessSettings:
     openai: OpenAICompatSettings = field(default_factory=OpenAICompatSettings)
     postgres: PostgresSettings = field(default_factory=PostgresSettings)
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
+    jwt: JWTSettings = field(default_factory=JWTSettings)
 
 
 def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
@@ -139,5 +155,18 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             require_approval_for_high_risk=_env_bool(
                 "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True
             ),
+        ),
+        jwt=JWTSettings(
+            enabled=_env_bool("HARNESS_JWT_ENABLED", False),
+            secret=os.getenv("HARNESS_JWT_SECRET", ""),
+            algorithm=os.getenv("HARNESS_JWT_ALGORITHM", "HS256").upper(),
+            issuer=os.getenv("HARNESS_JWT_ISSUER") or None,
+            audience=os.getenv("HARNESS_JWT_AUDIENCE") or None,
+            jwks_url=os.getenv("HARNESS_JWT_JWKS_URL", ""),
+            tenant_claim=os.getenv("HARNESS_JWT_TENANT_CLAIM", "tenant_id"),
+            user_claim=os.getenv("HARNESS_JWT_USER_CLAIM", "sub"),
+            roles_claim=os.getenv("HARNESS_JWT_ROLES_CLAIM", "roles"),
+            admin_role=os.getenv("HARNESS_JWT_ADMIN_ROLE", "admin"),
+            leeway_seconds=_env_int("HARNESS_JWT_LEEWAY_SECONDS", 30),
         ),
     )

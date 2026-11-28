@@ -16,6 +16,8 @@
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
 - **指标**：`GET /metrics` 暴露 Prometheus 文本指标（HTTP、run、tool、token、配额拒绝、
   worker 抢占、幂等 replay），无第三方依赖。
+- **用户级身份**：JWT/OIDC 验签，tenant/user/roles 来自 token claims；JWT 用户只能访问
+  自己的会话，admin 角色可跨用户；可用 HS256 secret 或 OIDC JWKS。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -58,7 +60,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 68 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 72 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -113,6 +115,7 @@ HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
 | `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key） |
 | `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
+| `HARNESS_JWT_ENABLED` | false | 启用用户级 JWT/OIDC 验签 |
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
 
 ## HTTP & SSE
@@ -290,8 +293,34 @@ X-API-Key: hk_acme_xxx
 兼容旧模式：`HARNESS_API_KEY` 非空时仍接受 **全局 Key + `X-Tenant-Id`**，
 此时租户/角色头由调用方声明，适合内网单租户；新部署建议用 DB Key。
 
-> DB Key 解决“全局 Key + 自声明租户”的越权问题，但仍是 API Key 而不是用户级身份。
-> 面向公网/多用户时，建议在外层接 JWT/OIDC，并把用户身份映射到 `X-User-Id`。
+### 用户级 JWT/OIDC
+
+```env
+HARNESS_JWT_ENABLED=true
+HARNESS_JWT_SECRET=<hs256-secret>        # HS256
+# 或：
+HARNESS_JWT_JWKS_URL=https://idp/.well-known/jwks.json
+HARNESS_JWT_ALGORITHM=RS256
+HARNESS_JWT_ISSUER=https://idp/
+HARNESS_JWT_AUDIENCE=agent-harness
+```
+
+请求：
+
+```text
+Authorization: Bearer <jwt>
+```
+
+- 身份来自 claims：`sub` → user，`tenant_id` → tenant，`roles` → roles（名称可通过
+  `HARNESS_JWT_TENANT_CLAIM` / `HARNESS_JWT_USER_CLAIM` / `HARNESS_JWT_ROLES_CLAIM` 覆盖）；
+- `exp` 必填；issuer/audience 可配；支持 PyJWT 的 HS*/RS*/ES*（OIDC JWKS 需 `HARNESS_JWT_JWKS_URL`）；
+- JWT 用户的会话/run/approval 默认只能访问自己的；`HARNESS_JWT_ADMIN_ROLE`（默认 `admin`）
+  可跨用户；`GET /v1/sessions` 自动按用户过滤；
+- `GET /v1/auth/me` 返回当前 tenant/user/roles/auth_type；
+- JWT 优先于 API Key；DB Key / legacy 仍可用。
+
+> DB Key 解决“全局 Key + 自声明租户”的越权问题，但仍是租户级 API Key；需要用户级隔离时用 JWT。
+> 本项目只负责验签，不签发/刷新 token，token 生命周期由 IdP 管理。
 
 ## 工具写法
 
@@ -367,3 +396,4 @@ uv run ruff check src tests
   `HARNESS_WORKER_LEASE_SECONDS` 设大或后续补 heartbeat。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
+- JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。

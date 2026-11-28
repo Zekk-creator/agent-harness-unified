@@ -8,6 +8,7 @@ from typing import Any
 
 from agent_harness.core.types import (
     ApiKey,
+    IdempotencyRecord,
     TenantQuota,
     TenantUsage,
     ApprovalDecision,
@@ -101,6 +102,20 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+
+    # --- API idempotency ---
+    @abstractmethod
+    async def get_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> IdempotencyRecord | None: ...
+
+    @abstractmethod
+    async def create_idempotency_record(self, record: IdempotencyRecord) -> bool: ...
+
+    @abstractmethod
+    async def delete_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> None: ...
 
     # --- Tenant quotas / usage / rate limiting ---
     @abstractmethod

@@ -19,6 +19,7 @@ from agent_harness.core.errors import ConcurrencyConflictError
 from agent_harness.core.types import (
     ApiKey,
     ApprovalRequest,
+    IdempotencyRecord,
     ApprovalStatus,
     Message,
     RiskLevel,
@@ -189,6 +190,25 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage.tokens_used, 42)
         loaded_usage = await self.storage.get_tenant_usage("acme", utc_now().date())
         self.assertEqual(loaded_usage.tokens_used, 42)
+
+        record = IdempotencyRecord(
+            idempotency_key="pg-key",
+            tenant_id="acme",
+            scope="run.create",
+            request_hash="hash",
+            run_id=run.run_id,
+        )
+        self.assertTrue(await self.storage.create_idempotency_record(record))
+        self.assertFalse(await self.storage.create_idempotency_record(record))
+        loaded_record = await self.storage.get_idempotency_record(
+            "acme", "run.create", "pg-key"
+        )
+        self.assertIsNotNone(loaded_record)
+        self.assertEqual(loaded_record.run_id, run.run_id)
+        await self.storage.delete_idempotency_record("acme", "run.create", "pg-key")
+        self.assertIsNone(
+            await self.storage.get_idempotency_record("acme", "run.create", "pg-key")
+        )
 
         self.assertTrue(await self.storage.request_run_cancel(run.run_id))
         cancelled_run = await self.storage.get_run(run.run_id)

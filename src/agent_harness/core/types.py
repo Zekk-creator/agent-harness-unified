@@ -252,6 +252,28 @@ class ApiKey:
 
 
 @dataclass
+class IdempotencyRecord:
+    """API 幂等键到 run_id 的映射。"""
+
+    idempotency_key: str
+    tenant_id: str
+    scope: str
+    request_hash: str
+    run_id: str
+    created_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "idempotency_key": self.idempotency_key,
+            "tenant_id": self.tenant_id,
+            "scope": self.scope,
+            "request_hash": self.request_hash,
+            "run_id": self.run_id,
+            "created_at": self.created_at.isoformat(),
+        }
+
+
+@dataclass
 class TenantQuota:
     """租户配额；0 表示不限制。"""
 

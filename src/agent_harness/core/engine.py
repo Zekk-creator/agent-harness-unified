@@ -42,6 +42,7 @@ from agent_harness.core.types import (
     ToolCall,
     ToolInvocation,
     ToolResult,
+    new_id,
     utc_now,
 )
 from agent_harness.providers.base import ModelProvider, ModelRequest
@@ -121,6 +122,7 @@ class AgentRuntime:
         model: str | None = None,
         temperature: float = 0.2,
         metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
     ) -> RunState:
         """Execute a run and directly return the persisted RunState."""
         run_id_holder: list[str] = []
@@ -130,6 +132,7 @@ class AgentRuntime:
             model=model,
             temperature=temperature,
             metadata=metadata,
+            run_id=run_id,
         ):
             if not run_id_holder:
                 run_id_holder.append(event.run_id)
@@ -148,6 +151,7 @@ class AgentRuntime:
         model: str | None = None,
         temperature: float = 0.2,
         metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Start a new run on an existing session and stream lifecycle/token events."""
         session = await self.storage.get_session(session_id)
@@ -155,6 +159,7 @@ class AgentRuntime:
             raise NotFoundError(f"Session '{session_id}' not found")
 
         run_state = RunState(
+            run_id=run_id or new_id("run"),
             session_id=session_id,
             status=RunStatus.RUNNING,
             model=model or self.provider.default_model,

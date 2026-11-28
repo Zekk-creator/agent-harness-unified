@@ -22,6 +22,7 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     ApiKey,
+    IdempotencyRecord,
     TenantQuota,
     TenantUsage,
     ToolInvocation,
@@ -49,6 +50,7 @@ class InMemoryStorage(StorageBackend):
         self._tenant_quotas: dict[str, TenantQuota] = {}
         self._tenant_usage: dict[tuple[str, date], TenantUsage] = {}
         self._rate_windows: dict[tuple[str, datetime], int] = {}
+        self._idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
 
     async def create_session(self, session: Session) -> Session:
         async with self._lock:
@@ -214,6 +216,27 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             run = self._runs.get(run_id)
             return copy.deepcopy(run) if run else None
+
+    async def get_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> IdempotencyRecord | None:
+        async with self._lock:
+            record = self._idempotency.get((tenant_id, scope, idempotency_key))
+            return copy.deepcopy(record) if record else None
+
+    async def create_idempotency_record(self, record: IdempotencyRecord) -> bool:
+        key = (record.tenant_id, record.scope, record.idempotency_key)
+        async with self._lock:
+            if key in self._idempotency:
+                return False
+            self._idempotency[key] = copy.deepcopy(record)
+            return True
+
+    async def delete_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> None:
+        async with self._lock:
+            self._idempotency.pop((tenant_id, scope, idempotency_key), None)
 
     async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
         async with self._lock:

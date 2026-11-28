@@ -9,6 +9,8 @@
 - **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
 - **可取消与配额**：`POST /v1/runs/{id}/cancel` 协作式取消（含 `run.cancelled` 事件）；
   按租户限制并发 run、每分钟请求数和每日 token，超限返回 `429`。
+- **API 幂等**：`POST /v1/runs` / `/v1/runs/stream` 支持 `Idempotency-Key`，
+  同 key 同 payload 复用同一个 run，terminal 流会 replay 事件；不同 payload 返回 `409`。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -35,7 +37,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -51,7 +53,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 52 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 56 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -151,6 +153,21 @@ curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
 ```
 
 其它：`GET /v1/runs/{run_id}/checkpoints`、`GET /v1/runs/{run_id}/traces`、`GET /v1/tools`。
+
+## API 幂等
+
+`POST /v1/runs` 和 `POST /v1/runs/stream` 支持：
+
+```text
+Idempotency-Key: <client-generated-key>
+```
+
+- 作用域：`tenant + run.create + key`；
+- 同 key、同 payload（session/input/model/temperature/metadata）→ 返回同一个 run；
+- 已完成/失败/取消的 run，stream 请求会 replay `run.started` + 终态事件；
+- 同 key、不同 payload → `409`；
+- 同 key 仍执行中 → `409`，客户端应稍后重试；
+- key 长度上限 200。
 
 ## Run 取消与租户配额
 
@@ -264,7 +281,7 @@ uv run ruff check src tests
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
 `harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
-`harness_tenant_quotas`、`harness_tenant_usage`、`harness_rate_limit_windows`。
+`harness_tenant_quotas`、`harness_tenant_usage`、`harness_rate_limit_windows`、`harness_idempotency_keys`。
 
 ## 已知边界
 
@@ -279,3 +296,4 @@ uv run ruff check src tests
 - Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
   也没有独立 worker/队列，run 仍绑定 API 进程。
 - 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
+- 幂等记录当前没有 TTL/定期清理；后续需要按 `created_at` 清理过期 key。

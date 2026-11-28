@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
@@ -17,7 +19,16 @@ from agent_harness.core.errors import (
     TenantQuotaExceededError,
     TenantRateLimitError,
 )
-from agent_harness.core.types import ApprovalDecision, RunStatus, Session, utc_now
+from agent_harness.core.types import (
+    ApprovalDecision,
+    IdempotencyRecord,
+    RunState,
+    RunStatus,
+    Session,
+    StreamEvent,
+    new_id,
+    utc_now,
+)
 from agent_harness.server.deps import HarnessContainer, build_container
 from agent_harness.server.schemas import (
     CreateRunRequest,
@@ -114,6 +125,112 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         "used": usage.tokens_used,
                     },
                 )
+
+    def run_request_hash(req: CreateRunRequest) -> str:
+        payload = {
+            "session_id": req.session_id,
+            "input": req.input,
+            "model": req.model,
+            "temperature": req.temperature,
+            "metadata": req.metadata,
+        }
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    async def idempotent_run(
+        record: IdempotencyRecord, request_hash: str
+    ) -> RunState:
+        if record.request_hash != request_hash:
+            raise ConcurrencyConflictError(
+                "Idempotency-Key was reused with a different request payload"
+            )
+        existing = await app_container.storage.get_run(record.run_id)
+        if existing is None:
+            raise NotFoundError(f"Idempotent run '{record.run_id}' not found")
+        return existing
+
+    async def claim_idempotency(
+        request: Request, session: Session, req: CreateRunRequest
+    ) -> tuple[str | None, RunState | None]:
+        key = request.headers.get("Idempotency-Key")
+        if not key:
+            return None, None
+        if len(key) > 200:
+            raise HarnessError(
+                "Idempotency-Key must be at most 200 characters",
+                code="INVALID_IDEMPOTENCY_KEY",
+            )
+        scope = "run.create"
+        request_hash = run_request_hash(req)
+        existing = await app_container.storage.get_idempotency_record(
+            session.tenant_id, scope, key
+        )
+        if existing is not None:
+            return None, await idempotent_run(existing, request_hash)
+
+        run_id = new_id("run")
+        record = IdempotencyRecord(
+            idempotency_key=key,
+            tenant_id=session.tenant_id,
+            scope=scope,
+            request_hash=request_hash,
+            run_id=run_id,
+        )
+        created = await app_container.storage.create_idempotency_record(record)
+        if created:
+            return run_id, None
+
+        existing = await app_container.storage.get_idempotency_record(
+            session.tenant_id, scope, key
+        )
+        if existing is None:
+            raise HarnessError(
+                "Failed to claim idempotency key", code="IDEMPOTENCY_ERROR"
+            )
+        return None, await idempotent_run(existing, request_hash)
+
+    async def idempotent_replay(run_state: RunState) -> AsyncIterator[str]:
+        yield StreamEvent(
+            event="run.started",
+            run_id=run_state.run_id,
+            step=0,
+            data={
+                "session_id": run_state.session_id,
+                "model": run_state.model,
+                "idempotent_replay": True,
+            },
+        ).to_sse()
+        rendered = run_state
+        if run_state.status == RunStatus.COMPLETED:
+            rendered = await app_container.runtime.render_run_state(run_state)
+            yield StreamEvent(
+                event="run.completed",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={
+                    "output": rendered.final_output,
+                    "usage": run_state.usage.to_dict(),
+                    "idempotent_replay": True,
+                },
+            ).to_sse()
+        elif run_state.status == RunStatus.CANCELLED:
+            yield StreamEvent(
+                event="run.cancelled",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={"reason": run_state.error_message, "idempotent_replay": True},
+            ).to_sse()
+        else:
+            yield StreamEvent(
+                event="run.failed",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={
+                    "error_code": run_state.error_code,
+                    "error_message": run_state.error_message,
+                    "idempotent_replay": True,
+                },
+            ).to_sse()
 
     @app.middleware("http")
     async def api_key_guard(request: Request, call_next):
@@ -333,12 +450,25 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)
         await enforce_run_quota(session.tenant_id)
+        reserved_run_id, existing = await claim_idempotency(request, session, req)
+        if existing is not None:
+            if existing.status not in {
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+            }:
+                raise ConcurrencyConflictError(
+                    "Idempotency-Key is already in progress; retry after the run finishes"
+                )
+            rendered = await app_container.runtime.render_run_state(existing)
+            return rendered.to_dict()
         run_state = await app_container.runtime.run_and_return(
             session_id=req.session_id,
             user_input=req.input,
             model=req.model,
             temperature=req.temperature,
             metadata=req.metadata,
+            run_id=reserved_run_id,
         )
         return run_state.to_dict()
 
@@ -346,6 +476,19 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def stream_run(req: CreateRunRequest, request: Request) -> StreamingResponse:
         session = await get_session_for_request(req.session_id, request)
         await enforce_run_quota(session.tenant_id)
+        reserved_run_id, existing = await claim_idempotency(request, session, req)
+        if existing is not None:
+            if existing.status not in {
+                RunStatus.COMPLETED,
+                RunStatus.FAILED,
+                RunStatus.CANCELLED,
+            }:
+                raise ConcurrencyConflictError(
+                    "Idempotency-Key is already in progress; retry after the run finishes"
+                )
+            return StreamingResponse(
+                idempotent_replay(existing), media_type="text/event-stream"
+            )
 
         async def event_generator() -> AsyncIterator[str]:
             async for event in app_container.runtime.stream_run(
@@ -354,6 +497,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 model=req.model,
                 temperature=req.temperature,
                 metadata=req.metadata,
+                run_id=reserved_run_id,
             ):
                 yield event.to_sse()
 

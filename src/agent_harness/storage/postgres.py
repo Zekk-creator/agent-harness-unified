@@ -26,6 +26,7 @@ from agent_harness.core.types import (
     Session,
     ToolCall,
     ApiKey,
+    IdempotencyRecord,
     TenantQuota,
     TenantUsage,
     ToolInvocation,
@@ -601,6 +602,58 @@ class PostgresStorage(StorageBackend):
             )
         return self._row_to_run(row) if row else None
 
+    async def get_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> IdempotencyRecord | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM harness_idempotency_keys
+                WHERE tenant_id = $1 AND scope = $2 AND idempotency_key = $3
+                """,
+                tenant_id,
+                scope,
+                idempotency_key,
+            )
+        return self._row_to_idempotency(row) if row is not None else None
+
+    async def create_idempotency_record(self, record: IdempotencyRecord) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO harness_idempotency_keys (
+                    tenant_id, scope, idempotency_key, request_hash, run_id, created_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (tenant_id, scope, idempotency_key) DO NOTHING
+                RETURNING idempotency_key
+                """,
+                record.tenant_id,
+                record.scope,
+                record.idempotency_key,
+                record.request_hash,
+                record.run_id,
+                record.created_at,
+            )
+        return inserted is not None
+
+    async def delete_idempotency_record(
+        self, tenant_id: str, scope: str, idempotency_key: str
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                DELETE FROM harness_idempotency_keys
+                WHERE tenant_id = $1 AND scope = $2 AND idempotency_key = $3
+                """,
+                tenant_id,
+                scope,
+                idempotency_key,
+            )
+
     async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
@@ -1036,6 +1089,17 @@ class PostgresStorage(StorageBackend):
             review_comment=row["review_comment"],
             created_at=row["created_at"],
             decided_at=row["decided_at"],
+        )
+
+    @staticmethod
+    def _row_to_idempotency(row: Any) -> IdempotencyRecord:
+        return IdempotencyRecord(
+            idempotency_key=row["idempotency_key"],
+            tenant_id=row["tenant_id"],
+            scope=row["scope"],
+            request_hash=row["request_hash"],
+            run_id=row["run_id"],
+            created_at=row["created_at"],
         )
 
     @staticmethod

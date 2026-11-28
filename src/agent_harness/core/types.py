@@ -146,6 +146,7 @@ class Message:
     pinned: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
+    seq_no: int | None = None
 
     def to_openai_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -171,6 +172,7 @@ class Message:
             "pinned": self.pinned,
             "metadata": self.metadata,
             "created_at": self.created_at.isoformat(),
+            "seq_no": self.seq_no,
         }
 
     @classmethod
@@ -191,6 +193,7 @@ class Message:
             pinned=bool(data.get("pinned", False)),
             metadata=dict(data.get("metadata") or {}),
             created_at=created_dt,
+            seq_no=data.get("seq_no"),
         )
 
 

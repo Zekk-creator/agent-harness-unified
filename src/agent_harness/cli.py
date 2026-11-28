@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import click
@@ -251,6 +252,41 @@ def show_quota_command(tenant: str | None) -> None:
             str(getattr(usage, "runs_count", 0)),
         )
     console.print(table)
+
+
+@cli.command("purge")
+@click.option("--older-than-days", required=True, type=int, help="Delete sessions older than N days.")
+@click.option("--tenant", default=None, help="Optional tenant filter.")
+@click.option("--dry-run", is_flag=True, default=False, help="Only count candidates.")
+def purge_command(older_than_days: int, tenant: str | None, dry_run: bool) -> None:
+    """Delete expired sessions and maintenance records."""
+    settings = load_settings()
+    cutoff = utc_now() - timedelta(days=max(0, older_than_days))
+
+    async def _run() -> tuple[int, int, int]:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            sessions = await storage.count_sessions_before(cutoff, tenant)
+            if dry_run:
+                return sessions, 0, 0
+            sessions = await storage.purge_sessions_before(cutoff, tenant)
+            idempotency = await storage.purge_idempotency_before(cutoff)
+            windows = await storage.purge_rate_limit_windows_before(cutoff)
+            return sessions, idempotency, windows
+        finally:
+            await storage.close()
+
+    sessions, idempotency, windows = asyncio.run(_run())
+    if dry_run:
+        console.print(f"[bold yellow]Dry run:[/] {sessions} session(s) would be deleted")
+    else:
+        console.print(
+            f"[bold green]Purged:[/] sessions={sessions} "
+            f"idempotency={idempotency} rate_windows={windows}"
+        )
 
 
 @cli.command()

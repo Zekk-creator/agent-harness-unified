@@ -103,6 +103,31 @@ class StorageBackend(ABC):
     @abstractmethod
     async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
 
+    # --- Data lifecycle ---
+    @abstractmethod
+    async def delete_session(self, session_id: str) -> bool: ...
+
+    @abstractmethod
+    async def list_messages_page(
+        self, session_id: str, limit: int, before_seq: int | None = None
+    ) -> tuple[list[Message], bool]: ...
+
+    @abstractmethod
+    async def count_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int: ...
+
+    @abstractmethod
+    async def purge_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int: ...
+
+    @abstractmethod
+    async def purge_idempotency_before(self, cutoff: datetime) -> int: ...
+
+    @abstractmethod
+    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int: ...
+
     # --- Background worker leases / queue ---
     @abstractmethod
     async def claim_pending_run(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import timedelta
 import unittest
 import uuid
 from pathlib import Path
@@ -242,6 +243,38 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         cancelled_approval = await self.storage.get_approval(approval.approval_id)
         self.assertIsNotNone(cancelled_approval)
         self.assertEqual(cancelled_approval.status, ApprovalStatus.CANCELLED)
+
+
+    async def test_message_pagination_and_session_delete(self) -> None:
+        session = await self.storage.create_session(Session(title="pg-pages"))
+        for index in range(15):
+            await self.storage.append_message(
+                session.session_id,
+                Message(role=Role.USER, content=f"m{index}"),
+            )
+        first, has_more = await self.storage.list_messages_page(
+            session.session_id, 10
+        )
+        self.assertTrue(has_more)
+        self.assertEqual([m.content for m in first], [f"m{i}" for i in range(5, 15)])
+        self.assertEqual(first[0].seq_no, 6)
+        second, has_more = await self.storage.list_messages_page(
+            session.session_id, 10, first[0].seq_no
+        )
+        self.assertFalse(has_more)
+        self.assertEqual(len(second), 5)
+
+        self.assertTrue(await self.storage.delete_session(session.session_id))
+        self.assertIsNone(await self.storage.get_session(session.session_id))
+        self.assertEqual(await self.storage.list_messages(session.session_id), [])
+
+        old = await self.storage.create_session(
+            Session(title="old", updated_at=utc_now() - timedelta(days=40))
+        )
+        cutoff = utc_now() - timedelta(days=30)
+        self.assertGreaterEqual(await self.storage.count_sessions_before(cutoff), 1)
+        self.assertGreaterEqual(await self.storage.purge_sessions_before(cutoff), 1)
+        self.assertIsNone(await self.storage.get_session(old.session_id))
 
 
 if __name__ == "__main__":

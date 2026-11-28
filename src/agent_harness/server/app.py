@@ -439,6 +439,36 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         )
         return {"sessions": [s.to_dict() for s in sessions]}
 
+    @app.get("/v1/sessions/{session_id}/messages")
+    async def list_session_messages(
+        session_id: str,
+        request: Request,
+        limit: int = 50,
+        before_seq: int | None = None,
+    ) -> dict[str, Any]:
+        await get_session_for_request(session_id, request)
+        if limit < 1 or limit > 200:
+            raise HarnessError("limit must be between 1 and 200", code="INVALID_ARGUMENTS")
+        messages, has_more = await app_container.storage.list_messages_page(
+            session_id, limit, before_seq
+        )
+        next_before_seq = (
+            messages[0].seq_no if has_more and messages and messages[0].seq_no else None
+        )
+        return {
+            "messages": [message.to_dict() for message in messages],
+            "has_more": has_more,
+            "next_before_seq": next_before_seq,
+        }
+
+    @app.delete("/v1/sessions/{session_id}")
+    async def delete_session(session_id: str, request: Request) -> dict[str, Any]:
+        await get_session_for_request(session_id, request)
+        deleted = await app_container.storage.delete_session(session_id)
+        if not deleted:
+            raise NotFoundError(f"Session '{session_id}' not found")
+        return {"session_id": session_id, "deleted": True}
+
     @app.get("/v1/sessions/{session_id}")
     async def get_session(session_id: str, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(session_id, request)

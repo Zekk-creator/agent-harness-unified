@@ -449,7 +449,7 @@ class PostgresStorage(StorageBackend):
             rows = await conn.fetch(
                 """
                 SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
-                       pinned, metadata, created_at
+                       pinned, metadata, created_at, seq_no
                 FROM harness_messages
                 WHERE session_id = $1
                 ORDER BY seq_no ASC
@@ -457,6 +457,143 @@ class PostgresStorage(StorageBackend):
                 session_id,
             )
         return [self._row_to_message(r) for r in rows]
+
+    async def list_messages_page(
+        self, session_id: str, limit: int, before_seq: int | None = None
+    ) -> tuple[list[Message], bool]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
+                       pinned, metadata, created_at, seq_no
+                FROM harness_messages
+                WHERE session_id = $1
+                  AND ($2::bigint IS NULL OR seq_no < $2)
+                ORDER BY seq_no DESC
+                LIMIT $3
+                """,
+                session_id,
+                before_seq,
+                limit + 1,
+            )
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        return [self._row_to_message(row) for row in reversed(page_rows)], has_more
+
+    async def delete_session(self, session_id: str) -> bool:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    DELETE FROM harness_idempotency_keys
+                    WHERE run_id IN (
+                        SELECT run_id FROM harness_runs WHERE session_id = $1
+                    )
+                    """,
+                    session_id,
+                )
+                deleted = await conn.fetchval(
+                    "DELETE FROM harness_sessions WHERE session_id = $1 RETURNING session_id",
+                    session_id,
+                )
+        return deleted is not None
+
+    async def count_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM harness_sessions s
+                WHERE s.updated_at < $1
+                  AND ($2::text IS NULL OR s.tenant_id = $2)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM harness_runs r
+                      WHERE r.session_id = s.session_id
+                        AND r.status IN ('pending', 'running', 'waiting_approval')
+                  )
+                """,
+                cutoff,
+                tenant_id,
+            )
+        return int(count)
+
+    async def purge_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    """
+                    SELECT s.session_id
+                    FROM harness_sessions s
+                    WHERE s.updated_at < $1
+                      AND ($2::text IS NULL OR s.tenant_id = $2)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM harness_runs r
+                          WHERE r.session_id = s.session_id
+                            AND r.status IN ('pending', 'running', 'waiting_approval')
+                      )
+                    FOR UPDATE
+                    """,
+                    cutoff,
+                    tenant_id,
+                )
+                session_ids = [row["session_id"] for row in rows]
+                if not session_ids:
+                    return 0
+                await conn.execute(
+                    """
+                    DELETE FROM harness_idempotency_keys
+                    WHERE run_id IN (
+                        SELECT run_id FROM harness_runs
+                        WHERE session_id = ANY($1::text[])
+                    )
+                    """,
+                    session_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM harness_sessions WHERE session_id = ANY($1::text[])",
+                    session_ids,
+                )
+        return len(session_ids)
+
+    async def purge_idempotency_before(self, cutoff: datetime) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                """
+                WITH deleted AS (
+                    DELETE FROM harness_idempotency_keys
+                    WHERE created_at < $1
+                    RETURNING 1
+                )
+                SELECT COUNT(*) FROM deleted
+                """,
+                cutoff,
+            )
+        return int(count)
+
+    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                """
+                WITH deleted AS (
+                    DELETE FROM harness_rate_limit_windows
+                    WHERE window_start < $1
+                    RETURNING 1
+                )
+                SELECT COUNT(*) FROM deleted
+                """,
+                cutoff,
+            )
+        return int(count)
 
     # --- Runs & Checkpoints ---
     async def create_run(self, run: RunState) -> RunState:
@@ -1094,6 +1231,7 @@ class PostgresStorage(StorageBackend):
             pinned=bool(row["pinned"]),
             metadata=_decode_jsonb(row["metadata"], {}),
             created_at=row["created_at"],
+            seq_no=row["seq_no"],
         )
 
     @staticmethod

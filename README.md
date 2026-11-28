@@ -13,6 +13,7 @@
   同 key 同 payload 复用同一个 run，terminal 流会 replay 事件；不同 payload 返回 `409`。
 - **后台 Worker**：`POST /v1/runs/async` 只入队，worker 通过 DB 租约抢占 `PENDING` run，
   API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收。
+- **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
 - **工具治理**：
   - Pydantic 参数模型强校验（类型/正则/默认值）；
   - 会话级 `allowed_tools` 最小权限白名单（`null` 表示不限制，兼容旧会话）；
@@ -39,7 +40,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -55,7 +56,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 59 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 64 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -210,6 +211,28 @@ harness show-quota --tenant acme
 - `TENANT_TOKEN_QUOTA_EXCEEDED`：当日已用 token 超过上限，下一次创建 run 时拦截；
 - 每日用量在 run 进入终态时记账。
 
+## 数据生命周期
+
+消息分页（游标为 `seq_no`，返回按时间升序）：
+
+```bash
+curl "http://localhost:8000/v1/sessions/sess_xxx/messages?limit=50"
+curl "http://localhost:8000/v1/sessions/sess_xxx/messages?limit=50&before_seq=100"
+```
+
+- `has_more=true` 时用 `next_before_seq` 继续向更早翻页；
+- 会话详情接口仍返回全部消息，聊天 UI 建议走分页接口；
+- `DELETE /v1/sessions/{session_id}` 硬删除会话，级联清理 runs/messages/checkpoints/approvals/traces/artifacts/invocations。
+
+保留期清理：
+
+```bash
+# 先 dry-run
+harness purge --older-than-days 30 --dry-run
+# 真正删除（跳过仍有 active run 的会话）
+harness purge --older-than-days 30 --tenant acme
+```
+
 ## 认证与租户隔离
 
 推荐启用 **按租户签发的 DB API Key**：
@@ -316,3 +339,4 @@ uv run ruff check src tests
 - 幂等记录当前没有 TTL/定期清理；后续需要按 `created_at` 清理过期 key。
 - 异步 run 没有事件持久化/SSE 重放；长任务超过租约时间目前不会自动续租，需要把
   `HARNESS_WORKER_LEASE_SECONDS` 设大或后续补 heartbeat。
+- 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。

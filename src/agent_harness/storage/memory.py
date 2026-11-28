@@ -184,12 +184,126 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             if session_id not in self._sessions:
                 raise NotFoundError(f"Session '{session_id}' not found")
-            self._messages.setdefault(session_id, []).append(copy.deepcopy(message))
+            stored = copy.deepcopy(message)
+            if stored.seq_no is None:
+                stored.seq_no = len(self._messages.get(session_id, [])) + 1
+            self._messages.setdefault(session_id, []).append(stored)
             self._sessions[session_id].updated_at = utc_now()
 
     async def list_messages(self, session_id: str) -> list[Message]:
         async with self._lock:
             return [copy.deepcopy(m) for m in self._messages.get(session_id, [])]
+
+    async def list_messages_page(
+        self, session_id: str, limit: int, before_seq: int | None = None
+    ) -> tuple[list[Message], bool]:
+        async with self._lock:
+            items = list(self._messages.get(session_id, []))
+            if before_seq is not None:
+                items = [
+                    item
+                    for item in items
+                    if item.seq_no is not None and item.seq_no < before_seq
+                ]
+            has_more = len(items) > limit
+            page = items[-limit:] if limit > 0 else []
+            return [copy.deepcopy(item) for item in page], has_more
+
+    async def delete_session(self, session_id: str) -> bool:
+        async with self._lock:
+            return self._delete_session_locked(session_id)
+
+    def _delete_session_locked(self, session_id: str) -> bool:
+        if session_id not in self._sessions:
+            return False
+        run_ids = {
+            run.run_id for run in self._runs.values() if run.session_id == session_id
+        }
+        self._sessions.pop(session_id, None)
+        self._messages.pop(session_id, None)
+        for run_id in run_ids:
+            self._runs.pop(run_id, None)
+            self._checkpoints.pop(run_id, None)
+            self._spans.pop(run_id, None)
+        self._approvals = {
+            approval_id: approval
+            for approval_id, approval in self._approvals.items()
+            if approval.session_id != session_id
+        }
+        self._invocations = {
+            key: invocation
+            for key, invocation in self._invocations.items()
+            if invocation.session_id != session_id
+        }
+        self._artifacts = {
+            key: content
+            for key, content in self._artifacts.items()
+            if key[0] != session_id
+        }
+        self._idempotency = {
+            key: record
+            for key, record in self._idempotency.items()
+            if record.run_id not in run_ids
+        }
+        return True
+
+    async def count_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
+        async with self._lock:
+            return sum(
+                1
+                for session in self._sessions.values()
+                if session.updated_at < cutoff
+                and (tenant_id is None or session.tenant_id == tenant_id)
+                and not self._has_active_runs_locked(session.session_id)
+            )
+
+    async def purge_sessions_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
+        async with self._lock:
+            victims = [
+                session.session_id
+                for session in self._sessions.values()
+                if session.updated_at < cutoff
+                and (tenant_id is None or session.tenant_id == tenant_id)
+                and not self._has_active_runs_locked(session.session_id)
+            ]
+            for session_id in victims:
+                self._delete_session_locked(session_id)
+            return len(victims)
+
+    def _has_active_runs_locked(self, session_id: str) -> bool:
+        active = {
+            RunStatus.PENDING,
+            RunStatus.RUNNING,
+            RunStatus.WAITING_APPROVAL,
+        }
+        return any(
+            run.session_id == session_id and run.status in active
+            for run in self._runs.values()
+        )
+
+    async def purge_idempotency_before(self, cutoff: datetime) -> int:
+        async with self._lock:
+            victims = [
+                key
+                for key, record in self._idempotency.items()
+                if record.created_at < cutoff
+            ]
+            for key in victims:
+                self._idempotency.pop(key, None)
+            return len(victims)
+
+    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int:
+        async with self._lock:
+            victims = [
+                key for key in self._rate_windows if key[1] < cutoff
+            ]
+            for key in victims:
+                self._rate_windows.pop(key, None)
+            return len(victims)
 
     async def create_run(self, run: RunState) -> RunState:
         async with self._lock:

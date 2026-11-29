@@ -662,6 +662,23 @@ class AgentRuntime:
         loop_start = time.monotonic()
         _, max_total_tokens, timeout_seconds = self._resolved_budgets(run_state)
         deadline = loop_start + timeout_seconds
+        if (
+            not run_state.pending_tool_calls
+            and run_state.status == RunStatus.RUNNING
+        ):
+            recovered = await self._recover_pending_tool_calls(
+                run_state.session_id, run_state.run_id
+            )
+            if recovered:
+                run_state.pending_tool_calls = recovered
+                run_state = await self.storage.update_run(
+                    run_state, expected_version=run_state.version
+                )
+                logger.info(
+                    "recovered %d pending tool calls for run %s",
+                    len(recovered),
+                    run_state.run_id,
+                )
         tool_context = ToolContext(
             session_id=run_state.session_id,
             run_id=run_state.run_id,
@@ -828,6 +845,12 @@ class AgentRuntime:
                             f"limit is {self.settings.max_tool_calls_per_step}",
                             code="TOO_MANY_TOOL_CALLS",
                         )
+                    call_ids = [call.id for call in tool_calls]
+                    if len(call_ids) != len(set(call_ids)):
+                        raise HarnessError(
+                            "Model returned duplicate tool_call ids in one step",
+                            code="DUPLICATE_TOOL_CALL_ID",
+                        )
 
                     if await self._is_cancel_requested(run_state):
                         raise RunCancelledError("Run cancelled after model response")
@@ -870,6 +893,16 @@ class AgentRuntime:
                             },
                         )
                         return
+
+                    # Persist the whole pending batch before executing any tool.
+                    # If the process dies mid-batch, recovery can resume the
+                    # remaining calls instead of sending an incomplete
+                    # assistant(tool_calls) history to the provider.
+                    run_state.pending_tool_calls = list(assistant_msg.tool_calls)
+                    run_state = await self.storage.update_run(
+                        run_state, expected_version=run_state.version
+                    )
+                    await self._save_checkpoint(run_state)
 
                     # Execute tool calls (may pause for HITL approval)
                     paused, events = await self._execute_tool_batch(
@@ -986,6 +1019,36 @@ class AgentRuntime:
             "[用户取消] 该工具调用未执行",
             metadata={"cancelled": True},
         )
+
+    async def _recover_pending_tool_calls(
+        self, session_id: str, run_id: str
+    ) -> list[ToolCall]:
+        """Reconstruct an interrupted tool batch from message history.
+
+        This covers the narrow crash window between the assistant message being
+        committed and the pending-batch metadata being committed.
+        """
+        messages = await self.storage.list_run_context_messages(session_id, run_id)
+        current = [msg for msg in messages if msg.run_id == run_id]
+        last_index = -1
+        for index, msg in enumerate(current):
+            if msg.role == Role.ASSISTANT and msg.tool_calls:
+                last_index = index
+        if last_index < 0:
+            return []
+        assistant = current[last_index]
+        responded = {
+            msg.tool_call_id
+            for msg in current[last_index + 1 :]
+            if msg.role == Role.TOOL and msg.tool_call_id
+        }
+        pending = [
+            call for call in assistant.tool_calls if call.id not in responded
+        ]
+        # Only the very last assistant turn can be an interrupted batch; if a
+        # later assistant turn exists it must have no tool calls (handled above
+        # by last_index pointing to the newest assistant with tool calls).
+        return pending
 
     async def _execute_tool_batch(
         self,

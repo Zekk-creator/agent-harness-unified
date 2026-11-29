@@ -143,6 +143,12 @@ class AgentRuntime:
                 else []
             )
         )
+        # A caller-provided middleware list must not silently disable PII output
+        # sanitization while input is still redacted.
+        if self.settings.enable_pii_redaction and not self.pipeline.contains(
+            PIIRedactionMiddleware
+        ):
+            self.pipeline.add(PIIRedactionMiddleware(self.pii_sanitizer))
         self.notifier = notifier
         self._notification_tasks: set[asyncio.Task[Any]] = set()
         self.tracer = Tracer(self.storage, otel_tracer=otel_tracer)

@@ -7,7 +7,7 @@ import unittest
 
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.maintenance import MaintenanceService
-from agent_harness.core.types import RunState, RunStatus, Session, utc_now
+from agent_harness.core.types import Message, Role, RunState, RunStatus, Session, utc_now
 from agent_harness.providers.mock import MockProvider
 from agent_harness.storage.memory import InMemoryStorage
 from agent_harness.tools.registry import ToolRegistry
@@ -65,6 +65,30 @@ class TestOrphanRunCleanup(unittest.IsolatedAsyncioTestCase):
         loaded = await storage.get_run(run.run_id)
         self.assertEqual(loaded.status, RunStatus.FAILED)
         self.assertEqual(loaded.error_code, "RUN_ORPHANED")
+
+    async def test_pending_run_without_input_is_reaped(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="pending-orphan"))
+        run = await storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.PENDING)
+        )
+        storage._runs[run.run_id].updated_at = utc_now() - timedelta(seconds=600)
+        reaped = await storage.fail_stale_runs(utc_now() - timedelta(seconds=60))
+        self.assertEqual(reaped, 1)
+        self.assertEqual((await storage.get_run(run.run_id)).error_code, "RUN_ORPHANED")
+
+    async def test_pending_run_with_input_is_not_reaped(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="pending-valid"))
+        run = await storage.create_run_with_input(
+            RunState(session_id=session.session_id, status=RunStatus.PENDING),
+            Message(role=Role.USER, content="hello"),
+            None,
+        )
+        storage._runs[run.run_id].updated_at = utc_now() - timedelta(seconds=600)
+        reaped = await storage.fail_stale_runs(utc_now() - timedelta(seconds=60))
+        self.assertEqual(reaped, 0)
+        self.assertEqual((await storage.get_run(run.run_id)).status, RunStatus.PENDING)
 
     async def test_worker_leased_run_is_not_reaped(self) -> None:
         storage = InMemoryStorage()

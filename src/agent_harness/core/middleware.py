@@ -255,6 +255,9 @@ class MiddlewarePipeline:
     def add(self, middleware: Middleware) -> None:
         self._middlewares.append(middleware)
 
+    def contains(self, middleware_type: type[Middleware]) -> bool:
+        return any(isinstance(item, middleware_type) for item in self._middlewares)
+
     def validate_input(self, text: str) -> None:
         for middleware in self._middlewares:
             middleware.validate_input(text)

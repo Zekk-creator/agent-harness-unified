@@ -1450,10 +1450,20 @@ class PostgresStorage(StorageBackend):
                 WITH stale AS (
                     SELECT run_id
                     FROM harness_runs
-                    WHERE status = 'running'
-                      AND lease_owner IS NULL
-                      AND lease_expires_at IS NULL
-                      AND updated_at < $1
+                    WHERE (
+                        status = 'running'
+                        AND lease_owner IS NULL
+                        AND lease_expires_at IS NULL
+                        AND updated_at < $1
+                    ) OR (
+                        status = 'pending'
+                        AND updated_at < $1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM harness_messages m
+                            WHERE m.run_id = harness_runs.run_id
+                              AND m.role = 'user'
+                        )
+                    )
                     ORDER BY updated_at ASC
                     LIMIT $2
                     FOR UPDATE SKIP LOCKED

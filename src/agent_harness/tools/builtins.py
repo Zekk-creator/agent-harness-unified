@@ -36,7 +36,10 @@ def _safe_eval_math(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _safe_eval_math(node.body)
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return float(node.value)
+        value = float(node.value)
+        if not math.isfinite(value):
+            raise ValueError("Arithmetic constant is not finite")
+        return value
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
         left = _safe_eval_math(node.left)
         right = _safe_eval_math(node.right)
@@ -47,7 +50,10 @@ def _safe_eval_math(node: ast.AST) -> float:
             raise ValueError("Arithmetic result is not finite")
         return result
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
-        return float(_ALLOWED_UNARYOPS[type(node.op)](_safe_eval_math(node.operand)))
+        result = float(_ALLOWED_UNARYOPS[type(node.op)](_safe_eval_math(node.operand)))
+        if not math.isfinite(result):
+            raise ValueError("Arithmetic result is not finite")
+        return result
     raise ValueError("Unsupported arithmetic expression")
 
 

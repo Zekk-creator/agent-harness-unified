@@ -69,7 +69,7 @@ class RunWorker:
                 if isinstance(result, BaseException) and not isinstance(
                     result, asyncio.CancelledError
                 ):
-                    logger.error("worker task stopped with error", exc_info=result)
+                    logger.error("worker task stopped with error: %r", result)
 
     async def _loop(self) -> None:
         while not self._stop.is_set():

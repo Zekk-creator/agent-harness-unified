@@ -134,5 +134,25 @@ class TestPIIEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("13812345678", serialized, "消息轨迹里不应出现明文手机号")
 
 
+class TestPIICustomMiddleware(unittest.IsolatedAsyncioTestCase):
+    async def test_custom_middleware_list_still_gets_pii_gateway(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="custom-pii"))
+        runtime = AgentRuntime(
+            provider=MockProvider(),
+            storage=storage,
+            tool_registry=ToolRegistry(),
+            middlewares=[],
+        )
+        run = await runtime.run_and_return(
+            session_id=session.session_id, user_input="call 13812345678"
+        )
+        self.assertEqual(run.status, RunStatus.COMPLETED)
+        self.assertIn("13812345678", run.final_output or "")
+        messages = await storage.list_messages(session.session_id)
+        serialized = json.dumps([m.to_dict() for m in messages], ensure_ascii=False)
+        self.assertNotIn("13812345678", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,9 @@ class HarnessContainer:
     otel_tracer: Any | None = None
 
     async def startup(self) -> None:
-        logging.getLogger("agent_harness").setLevel(self.settings.log_level)
+        logging.getLogger("agent_harness").setLevel(
+            getattr(logging, self.settings.log_level, logging.INFO)
+        )
         await self.storage.initialize()
         if self.settings.worker_enabled:
             self.worker = RunWorker(

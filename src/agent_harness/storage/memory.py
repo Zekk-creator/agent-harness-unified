@@ -19,6 +19,7 @@ from agent_harness.core.types import (
     ApprovalStatus,
     Checkpoint,
     Message,
+    Role,
     RunState,
     RunStatus,
     Session,
@@ -753,10 +754,22 @@ class InMemoryStorage(StorageBackend):
             victims = [
                 run
                 for run in self._runs.values()
-                if run.status == RunStatus.RUNNING
-                and run.lease_owner is None
-                and run.lease_expires_at is None
-                and run.updated_at < cutoff
+                if run.updated_at < cutoff
+                and (
+                    (
+                        run.status == RunStatus.RUNNING
+                        and run.lease_owner is None
+                        and run.lease_expires_at is None
+                    )
+                    or (
+                        run.status == RunStatus.PENDING
+                        and not any(
+                            message.role == Role.USER
+                            for message in self._messages.get(run.session_id, [])
+                            if message.run_id == run.run_id
+                        )
+                    )
+                )
             ]
             for run in sorted(victims, key=lambda item: item.updated_at)[: max(1, limit)]:
                 run.status = RunStatus.FAILED

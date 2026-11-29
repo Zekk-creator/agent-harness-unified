@@ -14,7 +14,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from agent_harness.core.errors import ProviderError
-from agent_harness.core.types import ToolCall, Usage
+from agent_harness.core.types import ToolCall, Usage, new_id
 from agent_harness.providers.base import ModelChunk, ModelProvider, ModelRequest, ModelResponse
 
 RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
@@ -139,11 +139,11 @@ class OpenAICompatProvider(ModelProvider):
         content = msg.get("content") or ""
         raw_calls = msg.get("tool_calls") or []
         tool_calls: list[ToolCall] = []
-        for idx, tc in enumerate(raw_calls):
+        for tc in raw_calls:
             fn = tc.get("function") or {}
             tool_calls.append(
                 ToolCall(
-                    id=str(tc.get("id") or f"call_{idx}"),
+                    id=str(tc.get("id") or new_id("call")),
                     name=str(fn.get("name") or ""),
                     arguments=_safe_parse_json(str(fn.get("arguments") or "")),
                 )
@@ -263,11 +263,11 @@ class OpenAICompatProvider(ModelProvider):
 
         assembled_calls = [
             ToolCall(
-                id=buf["id"] or f"call_{idx}",
+                id=buf["id"] or new_id("call"),
                 name=buf["name"],
                 arguments=_safe_parse_json(buf["arguments"]),
             )
-            for idx, buf in sorted(tool_call_buffers.items())
+            for _, buf in sorted(tool_call_buffers.items())
             if buf["name"]
         ]
         yield ModelChunk(

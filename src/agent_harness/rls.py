@@ -69,6 +69,17 @@ async def setup_rls_role(
                 f'REVOKE INSERT, UPDATE, DELETE ON TABLE '
                 f'"{schema_name}".harness_agent_specs FROM "{role_name}"'
             )
+        # Migration bookkeeping is owner-only; the app role must not be able to
+        # rewrite migration history.
+        migrations_table = await conn.fetchval(
+            "SELECT to_regclass($1)",
+            f'"{schema_name}".harness_schema_migrations',
+        )
+        if migrations_table is not None:
+            await conn.execute(
+                f'REVOKE ALL PRIVILEGES ON TABLE '
+                f'"{schema_name}".harness_schema_migrations FROM "{role_name}"'
+            )
         await conn.execute(
             f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema_name}" '
             f'TO "{role_name}"'

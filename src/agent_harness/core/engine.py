@@ -234,8 +234,7 @@ class AgentRuntime:
             tuple(roles) if roles is not None else tuple(session.user_roles)
         )
         self._check_agent_roles(session, effective_roles)
-        vault = await self._load_vault(session)
-        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
+        vault, safe_user_input = await self._prepare_user_input(session, user_input)
         run_state = RunState(
             run_id=run_id or new_id("run"),
             session_id=session_id,
@@ -247,16 +246,13 @@ class AgentRuntime:
             budget=self._resolve_budget(session),
             tool_roles=effective_roles,
         )
-        run_state = await self.storage.create_run(
-            run_state, single_active=self.settings.session_single_run
-        )
-        await self.storage.append_message(
-            session_id,
+        encrypted_vault = await self._encrypt_vault(vault)
+        return await self.storage.create_run_with_input(
+            run_state,
             Message(role=Role.USER, content=safe_user_input),
-            run_id=run_state.run_id,
+            encrypted_vault,
+            single_active=self.settings.session_single_run,
         )
-        await self._persist_vault(session_id, vault)
-        return run_state
 
     async def stream_existing_run(
         self, *, run_id: str, temperature: float | None = None
@@ -323,8 +319,7 @@ class AgentRuntime:
             tuple(roles) if roles is not None else tuple(session.user_roles)
         )
         self._check_agent_roles(session, effective_roles)
-        vault = await self._load_vault(session)
-        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
+        vault, safe_user_input = await self._prepare_user_input(session, user_input)
         run_state = RunState(
             run_id=run_id or new_id("run"),
             session_id=session_id,
@@ -336,13 +331,13 @@ class AgentRuntime:
             budget=self._resolve_budget(session),
             tool_roles=effective_roles,
         )
-        run_state = await self.storage.create_run(
-            run_state, single_active=self.settings.session_single_run
+        encrypted_vault = await self._encrypt_vault(vault)
+        run_state = await self.storage.create_run_with_input(
+            run_state,
+            Message(role=Role.USER, content=safe_user_input),
+            encrypted_vault,
+            single_active=self.settings.session_single_run,
         )
-
-        user_msg = Message(role=Role.USER, content=safe_user_input)
-        await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
-        await self._persist_vault(session_id, vault)
 
         try:
             yield StreamEvent(
@@ -1640,11 +1635,23 @@ class AgentRuntime:
         except Exception:
             logger.warning("记录租户用量失败", exc_info=True)
 
+    async def _prepare_user_input(
+        self, session: Session, user_input: str
+    ) -> tuple[PIIVault, str]:
+        if not self.settings.enable_pii_redaction:
+            # Explicitly disabled: keep input/tool output untouched instead of
+            # the old half-sanitized state (input redacted, output not).
+            return PIIVault(), user_input
+        vault = await self._load_vault(session)
+        return vault, self.pii_sanitizer.sanitize_text(user_input, vault)
+
+    async def _encrypt_vault(self, vault: PIIVault) -> dict[str, Any]:
+        return await asyncio.to_thread(self.vault_cipher.encrypt, vault.to_dict())
+
     async def _persist_vault(self, session_id: str, vault: PIIVault) -> None:
-        encrypted = await asyncio.to_thread(
-            self.vault_cipher.encrypt, vault.to_dict()
+        await self.storage.save_session_vault(
+            session_id, await self._encrypt_vault(vault)
         )
-        await self.storage.save_session_vault(session_id, encrypted)
 
     def _notify(self, event: str, payload: dict[str, Any]) -> None:
         if self.notifier is None or not self.notifier.enabled:
@@ -1672,16 +1679,17 @@ class AgentRuntime:
         session = await self.storage.get_session(run_state.session_id)
         vault = await self._load_vault(session)
         rendered = copy.deepcopy(run_state)
-        if rendered.final_output:
-            rendered.final_output = self.pii_sanitizer.restore_text(
-                rendered.final_output, vault
-            )
-        # input_text is sanitized at rest like final_output; restore it only on
-        # the authorized outlet view so it never leaks into runs/checkpoints.
-        if rendered.input_text:
-            rendered.input_text = self.pii_sanitizer.restore_text(
-                rendered.input_text, vault
-            )
+        if self.settings.enable_pii_redaction:
+            if rendered.final_output:
+                rendered.final_output = self.pii_sanitizer.restore_text(
+                    rendered.final_output, vault
+                )
+            # input_text is sanitized at rest like final_output; restore it only on
+            # the authorized outlet view so it never leaks into runs/checkpoints.
+            if rendered.input_text:
+                rendered.input_text = self.pii_sanitizer.restore_text(
+                    rendered.input_text, vault
+                )
         return rendered
 
     async def preview_approval_arguments(self, approval_id: str) -> dict[str, Any]:

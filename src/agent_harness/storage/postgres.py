@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -164,15 +165,55 @@ class PostgresStorage(StorageBackend):
             return val == 1
 
     async def apply_migrations(self, migrations_dir: str | Path) -> list[str]:
-        """Execute all .sql files in migrations_dir in lexical order inside a transaction."""
+        """Apply only new .sql migrations, tracking filename + checksum.
+
+        Re-running is safe and a no-op. If an already-applied migration file is
+        edited, fail loudly instead of silently skipping or replaying a changed
+        data migration; add a new migration file instead.
+        """
         path = Path(migrations_dir)
         sql_files = sorted(path.glob("*.sql"))
         applied: list[str] = []
         async with self._admin_acquire() as conn:
             async with conn.transaction():
+                # Serialize concurrent migrate services.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('harness_schema_migrations'))"
+                )
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_schema_migrations (
+                        filename   TEXT PRIMARY KEY,
+                        checksum   TEXT NOT NULL,
+                        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                rows = await conn.fetch(
+                    "SELECT filename, checksum FROM harness_schema_migrations"
+                )
+                existing = {row["filename"]: row["checksum"] for row in rows}
                 for sql_file in sql_files:
                     sql = sql_file.read_text(encoding="utf-8")
+                    checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+                    previous = existing.get(sql_file.name)
+                    if previous is not None:
+                        if previous != checksum:
+                            raise HarnessError(
+                                f"Migration '{sql_file.name}' changed after it was applied; "
+                                "add a new migration instead of editing an applied one",
+                                code="MIGRATION_CHECKSUM_MISMATCH",
+                            )
+                        continue
                     await conn.execute(sql)
+                    await conn.execute(
+                        """
+                        INSERT INTO harness_schema_migrations (filename, checksum)
+                        VALUES ($1, $2)
+                        """,
+                        sql_file.name,
+                        checksum,
+                    )
                     applied.append(sql_file.name)
         return applied
 
@@ -778,9 +819,8 @@ class PostgresStorage(StorageBackend):
         return int(count)
 
     # --- Runs & Checkpoints ---
-    async def create_run(
-        self, run: RunState, *, single_active: bool = False
-    ) -> RunState:
+    @staticmethod
+    def _encode_run_meta(run: RunState) -> dict[str, Any]:
         run_meta = {
             **run.metadata,
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
@@ -796,6 +836,12 @@ class PostgresStorage(StorageBackend):
             run_meta["_execution_token"] = run.execution_token
             if run.execution_started_at is not None:
                 run_meta["_execution_started_at"] = run.execution_started_at.isoformat()
+        return run_meta
+
+    async def create_run(
+        self, run: RunState, *, single_active: bool = False
+    ) -> RunState:
+        run_meta = self._encode_run_meta(run)
         async with self._acquire() as conn:
             if single_active:
                 # Serialize the check+insert per session. Without the advisory
@@ -824,6 +870,97 @@ class PostgresStorage(StorageBackend):
                     await self._insert_run(conn, run, run_meta)
             else:
                 await self._insert_run(conn, run, run_meta)
+        return run
+
+    async def create_run_with_input(
+        self,
+        run: RunState,
+        message: Message,
+        vault: dict[str, Any] | None,
+        *,
+        single_active: bool = False,
+    ) -> RunState:
+        """Insert run + first user message (+ vault) atomically.
+
+        A worker must never observe a PENDING run whose input message (or PII
+        vault) has not been committed yet.
+        """
+        run_meta = self._encode_run_meta(run)
+        async with self._acquire() as conn:
+            async with conn.transaction():
+                if single_active:
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext($1))",
+                        run.session_id,
+                    )
+                    active = await conn.fetchval(
+                        """
+                        SELECT 1
+                        FROM harness_runs
+                        WHERE session_id = $1
+                          AND status IN ('pending', 'running', 'waiting_approval')
+                        LIMIT 1
+                        """,
+                        run.session_id,
+                    )
+                    if active is not None:
+                        raise ConcurrencyConflictError(
+                            f"Session '{run.session_id}' already has an active run",
+                            code="SESSION_BUSY",
+                        )
+                await self._insert_run(conn, run, run_meta)
+                # Same advisory lock used by append_message; reentrant inside
+                # this transaction and keeps seq_no allocation serialized.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    run.session_id,
+                )
+                next_seq = await conn.fetchval(
+                    "SELECT COALESCE(MAX(seq_no), 0) + 1 FROM harness_messages "
+                    "WHERE session_id = $1",
+                    run.session_id,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO harness_messages (
+                        message_id, session_id, run_id, seq_no, role, content,
+                        name, tool_call_id, tool_calls_json, pinned, metadata, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12)
+                    """,
+                    message.message_id,
+                    run.session_id,
+                    run.run_id,
+                    int(next_seq),
+                    message.role.value,
+                    message.content,
+                    message.name,
+                    message.tool_call_id,
+                    json.dumps(
+                        [tc.to_dict() for tc in message.tool_calls],
+                        ensure_ascii=False,
+                    ),
+                    message.pinned,
+                    json.dumps(message.metadata, ensure_ascii=False),
+                    message.created_at,
+                )
+                if vault is not None:
+                    await conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET pii_vault = $2::jsonb, updated_at = $3
+                        WHERE session_id = $1
+                        """,
+                        run.session_id,
+                        json.dumps(vault, ensure_ascii=False),
+                        utc_now(),
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE harness_sessions SET updated_at = $2 WHERE session_id = $1",
+                        run.session_id,
+                        utc_now(),
+                    )
         return run
 
     async def _insert_run(self, conn: Any, run: RunState, run_meta: dict[str, Any]) -> None:
@@ -861,21 +998,7 @@ class PostgresStorage(StorageBackend):
 
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
         now = utc_now()
-        run_meta = {
-            **run.metadata,
-            "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
-            "_pending_approval_id": run.pending_approval_id,
-        }
-        if run.budget:
-            run_meta["_budget"] = dict(run.budget)
-        if run.temperature is not None:
-            run_meta["_temperature"] = run.temperature
-        if run.tool_roles is not None:
-            run_meta["_tool_roles"] = list(run.tool_roles)
-        if run.execution_token:
-            run_meta["_execution_token"] = run.execution_token
-            if run.execution_started_at is not None:
-                run_meta["_execution_started_at"] = run.execution_started_at.isoformat()
+        run_meta = self._encode_run_meta(run)
         async with self._acquire() as conn:
             # Lease ownership is mutated only by claim/heartbeat/release. Writes
             # carry the caller's fencing token and are rejected after a reclaim.

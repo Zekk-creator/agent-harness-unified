@@ -1,15 +1,18 @@
-"""Migration replay: every `harness migrate` re-applies all SQL files."""
+"""Migration tracking: first run applies all files; second run is a no-op."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
 
 import asyncpg
 
+from agent_harness.core.errors import HarnessError
 from agent_harness.storage.postgres import PostgresStorage
 
 DEFAULT_DSN = "postgresql://postgres:postgres@localhost:5433/postgres"
@@ -50,15 +53,16 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
             finally:
                 await admin.close()
 
-    async def test_migrations_can_be_replayed(self) -> None:
+    async def test_migrations_are_applied_once_and_tracked(self) -> None:
         first = await self.storage.apply_migrations(MIGRATIONS_DIR)
         second = await self.storage.apply_migrations(MIGRATIONS_DIR)
-        self.assertEqual(first, second)
-        self.assertIn("014_rls_tenant_isolation.sql", second)
-        self.assertIn("015_run_lease_token.sql", second)
-        self.assertIn("016_agent_spec_sessions.sql", second)
-        self.assertIn("017_tenant_agent_allowlist.sql", second)
-        self.assertIn("018_agent_spec_catalog.sql", second)
+        self.assertEqual(len(first), 18)
+        self.assertEqual(second, [])
+        self.assertIn("014_rls_tenant_isolation.sql", first)
+        self.assertIn("015_run_lease_token.sql", first)
+        self.assertIn("016_agent_spec_sessions.sql", first)
+        self.assertIn("017_tenant_agent_allowlist.sql", first)
+        self.assertIn("018_agent_spec_catalog.sql", first)
 
         async with self.pool.acquire() as conn:
             columns = {
@@ -81,6 +85,21 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lease_token", columns)
         self.assertEqual(policies, 14)
         self.assertEqual(rls_tables, 14)
+
+    async def test_changed_applied_migration_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "migrations"
+            shutil.copytree(MIGRATIONS_DIR, target)
+            first = await self.storage.apply_migrations(target)
+            self.assertEqual(len(first), 18)
+            (target / "018_agent_spec_catalog.sql").write_text(
+                "SELECT 1;\n", encoding="utf-8"
+            )
+            with self.assertRaises(HarnessError) as raised:
+                await self.storage.apply_migrations(target)
+            self.assertEqual(
+                raised.exception.code, "MIGRATION_CHECKSUM_MISMATCH"
+            )
 
 
 if __name__ == "__main__":

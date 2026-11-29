@@ -443,6 +443,43 @@ class InMemoryStorage(StorageBackend):
             self._runs[stored.run_id] = stored
             return copy.deepcopy(stored)
 
+    async def create_run_with_input(
+        self,
+        run: RunState,
+        message: Message,
+        vault: dict[str, Any] | None,
+        *,
+        single_active: bool = False,
+    ) -> RunState:
+        async with self._lock:
+            if single_active and any(
+                item.session_id == run.session_id
+                and item.status
+                in {
+                    RunStatus.PENDING,
+                    RunStatus.RUNNING,
+                    RunStatus.WAITING_APPROVAL,
+                }
+                for item in self._runs.values()
+            ):
+                raise ConcurrencyConflictError(
+                    f"Session '{run.session_id}' already has an active run",
+                    code="SESSION_BUSY",
+                )
+            session = self._sessions.get(run.session_id)
+            if session is None:
+                raise NotFoundError(f"Session '{run.session_id}' not found")
+            self._runs[run.run_id] = copy.deepcopy(run)
+            stored = copy.deepcopy(message)
+            stored.run_id = run.run_id
+            if stored.seq_no is None:
+                stored.seq_no = len(self._messages.get(run.session_id, [])) + 1
+            self._messages.setdefault(run.session_id, []).append(stored)
+            if vault is not None:
+                session.pii_vault = copy.deepcopy(vault)
+            session.updated_at = utc_now()
+            return copy.deepcopy(self._runs[run.run_id])
+
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
         async with self._lock:
             existing = self._runs.get(run.run_id)

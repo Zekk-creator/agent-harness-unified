@@ -907,6 +907,30 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         loaded = await self.storage.get_run(run.run_id)
         self.assertEqual(loaded.tool_roles, ("ops", "user"))
 
+    async def test_create_run_with_input_is_atomic(self) -> None:
+        session = await self.storage.create_session(Session(title="atomic-pg"))
+        run = RunState(session_id=session.session_id, status=RunStatus.PENDING)
+        vault = {"forward_map": {"13812345678": "[PHONE_1]"}}
+        await self.storage.create_run_with_input(
+            run,
+            Message(role=Role.USER, content="[PHONE_1]"),
+            vault,
+            single_active=True,
+        )
+        messages = await self.storage.list_messages(session.session_id)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].run_id, run.run_id)
+        self.assertEqual(
+            (await self.storage.get_session(session.session_id)).pii_vault, vault
+        )
+        with self.assertRaises(ConcurrencyConflictError):
+            await self.storage.create_run_with_input(
+                RunState(session_id=session.session_id, status=RunStatus.PENDING),
+                Message(role=Role.USER, content="second"),
+                None,
+                single_active=True,
+            )
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "
@@ -944,6 +968,10 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                     await conn.execute(
                         "UPDATE harness_agent_specs SET status = 'disabled' "
                         "WHERE agent_id = 'global-catalog'"
+                    )
+                with self.assertRaises(asyncpg.InsufficientPrivilegeError):
+                    await conn.execute(
+                        "SELECT COUNT(*) FROM harness_schema_migrations"
                     )
             with tenant_context("tenant-a"):
                 created = await app_storage.create_session(

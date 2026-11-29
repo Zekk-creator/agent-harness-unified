@@ -82,6 +82,16 @@ class StorageBackend(ABC):
     ) -> RunState: ...
 
     @abstractmethod
+    async def create_run_with_input(
+        self,
+        run: RunState,
+        message: Message,
+        vault: dict[str, Any] | None,
+        *,
+        single_active: bool = False,
+    ) -> RunState: ...
+
+    @abstractmethod
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...
 
     @abstractmethod

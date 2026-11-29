@@ -114,11 +114,15 @@ class FailOnceCreateStorage(InMemoryStorage):
         super().__init__()
         self.fail_create = True
 
-    async def create_run(self, run: RunState, *, single_active: bool = False):
+    async def create_run_with_input(
+        self, run: RunState, message, vault, *, single_active: bool = False
+    ):
         if self.fail_create:
             self.fail_create = False
             raise RuntimeError("db down once")
-        return await super().create_run(run, single_active=single_active)
+        return await super().create_run_with_input(
+            run, message, vault, single_active=single_active
+        )
 
 
 class TestIdempotencyCleanup(unittest.TestCase):

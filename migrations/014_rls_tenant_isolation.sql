@@ -2,6 +2,23 @@
 -- Policies are intentionally not FORCEd: the migration owner keeps full access.
 -- Production should connect the API with a non-owner role (and the worker with
 -- BYPASSRLS or a tenant-scoped service role) for these policies to apply.
+--
+-- Re-runnable: migrations are applied in lexical order on every `harness migrate`,
+-- so existing policies are dropped before being recreated.
+
+DROP POLICY IF EXISTS tenant_isolation ON harness_sessions;
+DROP POLICY IF EXISTS tenant_isolation ON harness_api_keys;
+DROP POLICY IF EXISTS tenant_isolation ON harness_tenant_quotas;
+DROP POLICY IF EXISTS tenant_isolation ON harness_tenant_usage;
+DROP POLICY IF EXISTS tenant_isolation ON harness_rate_limit_windows;
+DROP POLICY IF EXISTS tenant_isolation ON harness_idempotency_keys;
+DROP POLICY IF EXISTS tenant_isolation ON harness_messages;
+DROP POLICY IF EXISTS tenant_isolation ON harness_runs;
+DROP POLICY IF EXISTS tenant_isolation ON harness_checkpoints;
+DROP POLICY IF EXISTS tenant_isolation ON harness_approvals;
+DROP POLICY IF EXISTS tenant_isolation ON harness_artifacts;
+DROP POLICY IF EXISTS tenant_isolation ON harness_tool_invocations;
+DROP POLICY IF EXISTS tenant_isolation ON harness_trace_spans;
 
 ALTER TABLE harness_sessions ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON harness_sessions

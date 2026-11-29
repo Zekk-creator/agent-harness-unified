@@ -40,3 +40,16 @@ jobs:
         env:
           HARNESS_TEST_PG_DSN: postgresql://postgres:postgres@localhost:5432/postgres
         run: uv run pytest -q
+
+      - name: Migration replay
+        env:
+          HARNESS_TEST_PG_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: uv run python scripts/check_migrations.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t agent-harness:ci .

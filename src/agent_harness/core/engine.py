@@ -211,19 +211,21 @@ class AgentRuntime:
         session = await self.storage.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
+        vault = self._load_vault(session)
+        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
             run_id=run_id or new_id("run"),
             session_id=session_id,
             status=RunStatus.PENDING,
             model=self._resolve_model(session, model),
             temperature=self._resolve_temperature(session, temperature),
-            input_text=user_input,
+            input_text=safe_user_input,
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
         )
-        run_state = await self.storage.create_run(run_state)
-        vault = self._load_vault(session)
-        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
+        run_state = await self.storage.create_run(
+            run_state, single_active=self.settings.session_single_run
+        )
         await self.storage.append_message(
             session_id,
             Message(role=Role.USER, content=safe_user_input),
@@ -292,20 +294,22 @@ class AgentRuntime:
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
 
+        vault = self._load_vault(session)
+        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
             run_id=run_id or new_id("run"),
             session_id=session_id,
             status=RunStatus.RUNNING,
             model=self._resolve_model(session, model),
             temperature=self._resolve_temperature(session, temperature),
-            input_text=user_input,
+            input_text=safe_user_input,
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
         )
-        run_state = await self.storage.create_run(run_state)
+        run_state = await self.storage.create_run(
+            run_state, single_active=self.settings.session_single_run
+        )
 
-        vault = self._load_vault(session)
-        safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         user_msg = Message(role=Role.USER, content=safe_user_input)
         await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
         await self._persist_vault(session_id, vault)
@@ -1309,13 +1313,19 @@ class AgentRuntime:
         return PIIVault.from_dict(self.vault_cipher.decrypt(session.pii_vault))
 
     async def render_run_state(self, run_state: RunState) -> RunState:
-        """返回出口视图：final_output 已按会话 vault 还原，存储层仍保留占位符。"""
+        """返回出口视图：input/final_output 按会话 vault 还原，存储层仍保留占位符。"""
         session = await self.storage.get_session(run_state.session_id)
         vault = self._load_vault(session)
         rendered = copy.deepcopy(run_state)
         if rendered.final_output:
             rendered.final_output = self.pii_sanitizer.restore_text(
                 rendered.final_output, vault
+            )
+        # input_text is sanitized at rest like final_output; restore it only on
+        # the authorized outlet view so it never leaks into runs/checkpoints.
+        if rendered.input_text:
+            rendered.input_text = self.pii_sanitizer.restore_text(
+                rendered.input_text, vault
             )
         return rendered
 

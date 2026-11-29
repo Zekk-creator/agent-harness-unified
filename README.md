@@ -222,6 +222,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_MAX_TOTAL_TOKENS` | 32000 | 单 run token 上限 |
 | `HARNESS_RUN_TIMEOUT_SECONDS` | 180 | 单 run 墙钟上限 |
 | `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
+| `HARNESS_SESSION_SINGLE_RUN` | true | 同一会话同时只允许一个活跃 run；并发创建返回 `409 SESSION_BUSY` |
 | `HARNESS_CONTEXT_MAX_TOKENS` | 16000 | 单次上下文预算 |
 | `HARNESS_TOOL_OUTPUT_MAX_CHARS` | 4000 | 超长输出卸载阈值 |
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
@@ -745,6 +746,8 @@ uv run ruff check src tests
 - token 估算为启发式，最终以 provider 返回的 usage 为准。
 - Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
   后台 worker 已独立，但一次 run 仍由单个 worker 进程执行。
+- 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回
+  `409 SESSION_BUSY`；这是为了避免并发 run 覆盖会话级 PII vault 与摘要。
 - 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
 - 异步 run 没有事件持久化/SSE 重放，客户端需轮询；worker 丢失租约后无法中断已发出的
   provider/tool 调用，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。

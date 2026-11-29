@@ -732,6 +732,35 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(released.lease_owner)
         self.assertIsNone(released.lease_token)
 
+    async def test_session_single_active_run_guard(self) -> None:
+        session = await self.storage.create_session(Session(title="single-active"))
+
+        async def create() -> RunState:
+            return await self.storage.create_run(
+                RunState(session_id=session.session_id, status=RunStatus.PENDING),
+                single_active=True,
+            )
+
+        results = await asyncio.gather(
+            create(), create(), create(), return_exceptions=True
+        )
+        winners = [item for item in results if isinstance(item, RunState)]
+        conflicts = [
+            item for item in results if isinstance(item, ConcurrencyConflictError)
+        ]
+        self.assertEqual(len(winners), 1, results)
+        self.assertEqual(len(conflicts), 2, results)
+
+        winner = winners[0]
+        winner.status = RunStatus.COMPLETED
+        await self.storage.update_run(winner)
+
+        next_run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.PENDING),
+            single_active=True,
+        )
+        self.assertNotEqual(winner.run_id, next_run.run_id)
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "

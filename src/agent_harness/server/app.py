@@ -983,7 +983,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
-            return existing.to_dict()
+            rendered = await app_container.runtime.render_run_state(existing)
+            return rendered.to_dict()
         run_state = await app_container.runtime.enqueue_run(
             session_id=req.session_id,
             user_input=req.input,
@@ -992,7 +993,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             metadata=req.metadata,
             run_id=reserved_run_id,
         )
-        return run_state.to_dict()
+        rendered = await app_container.runtime.render_run_state(run_state)
+        return rendered.to_dict()
 
     @app.post("/v1/runs")
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:

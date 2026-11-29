@@ -95,6 +95,17 @@ class TestVaultEncryptionEndToEnd(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(paused.status, RunStatus.WAITING_APPROVAL)
 
+        at_rest = await storage.get_run(paused.run_id)
+        self.assertIsNotNone(at_rest)
+        self.assertEqual(at_rest.input_text, "给 [PHONE_1] 退款")
+        self.assertNotIn("13812345678", at_rest.input_text)
+        checkpoints = await storage.list_checkpoints(paused.run_id)
+        self.assertGreater(len(checkpoints), 0)
+        for checkpoint in checkpoints:
+            self.assertNotIn(
+                "13812345678", json.dumps(checkpoint.state, ensure_ascii=False)
+            )
+
         stored = await storage.get_session(session.session_id)
         self.assertIsNotNone(stored)
         self.assertIn("__vault_enc__", stored.pii_vault)
@@ -123,6 +134,7 @@ class TestVaultEncryptionEndToEnd(unittest.IsolatedAsyncioTestCase):
 
         rendered = await runtime.render_run_state(db_run)
         self.assertEqual(rendered.final_output, "已为 13812345678 退款")
+        self.assertEqual(rendered.input_text, "给 13812345678 退款")
 
 
 if __name__ == "__main__":

@@ -414,8 +414,24 @@ class InMemoryStorage(StorageBackend):
                 self._rate_windows.pop(key, None)
             return len(victims)
 
-    async def create_run(self, run: RunState) -> RunState:
+    async def create_run(
+        self, run: RunState, *, single_active: bool = False
+    ) -> RunState:
         async with self._lock:
+            if single_active and any(
+                item.session_id == run.session_id
+                and item.status
+                in {
+                    RunStatus.PENDING,
+                    RunStatus.RUNNING,
+                    RunStatus.WAITING_APPROVAL,
+                }
+                for item in self._runs.values()
+            ):
+                raise ConcurrencyConflictError(
+                    f"Session '{run.session_id}' already has an active run",
+                    code="SESSION_BUSY",
+                )
             stored = copy.deepcopy(run)
             self._runs[stored.run_id] = stored
             return copy.deepcopy(stored)

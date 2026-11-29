@@ -77,7 +77,9 @@ class StorageBackend(ABC):
 
     # --- Runs & Checkpoints ---
     @abstractmethod
-    async def create_run(self, run: RunState) -> RunState: ...
+    async def create_run(
+        self, run: RunState, *, single_active: bool = False
+    ) -> RunState: ...
 
     @abstractmethod
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...

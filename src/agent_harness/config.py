@@ -84,6 +84,8 @@ class RuntimeSettings:
     context_max_tokens: int = 16000
     tool_output_max_chars: int = 4000
     max_consecutive_repeats: int = 2
+    # 同一会话串行执行：防止并发 run 覆盖 PII vault / 摘要等会话级状态。
+    session_single_run: bool = True
     secret_key: str = ""
     vault_key_id: str = "v1"
     previous_secret_keys: dict[str, str] = field(default_factory=dict)
@@ -215,6 +217,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             context_max_tokens=_env_int("HARNESS_CONTEXT_MAX_TOKENS", 16000),
             tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),
             max_consecutive_repeats=_env_int("HARNESS_MAX_CONSECUTIVE_REPEATS", 2),
+            session_single_run=_env_bool("HARNESS_SESSION_SINGLE_RUN", True),
             secret_key=os.getenv("HARNESS_SECRET_KEY", ""),
             vault_key_id=os.getenv("HARNESS_VAULT_KEY_ID", "v1"),
             previous_secret_keys=_env_json_dict("HARNESS_VAULT_PREVIOUS_KEYS"),

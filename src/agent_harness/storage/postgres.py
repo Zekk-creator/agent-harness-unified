@@ -770,7 +770,9 @@ class PostgresStorage(StorageBackend):
         return int(count)
 
     # --- Runs & Checkpoints ---
-    async def create_run(self, run: RunState) -> RunState:
+    async def create_run(
+        self, run: RunState, *, single_active: bool = False
+    ) -> RunState:
         run_meta = {
             **run.metadata,
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
@@ -781,38 +783,67 @@ class PostgresStorage(StorageBackend):
         if run.temperature is not None:
             run_meta["_temperature"] = run.temperature
         async with self._acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO harness_runs (
-                    run_id, session_id, status, model, current_step, version,
-                    input_text, final_output, error_code, error_message,
-                    usage_json, metadata, started_at, updated_at, completed_at,
-                    cancel_requested, cancelled_at, lease_owner, lease_expires_at, attempts
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20)
-                """,
-                run.run_id,
-                run.session_id,
-                run.status.value,
-                run.model,
-                run.current_step,
-                run.version,
-                run.input_text,
-                run.final_output,
-                run.error_code,
-                run.error_message,
-                json.dumps(run.usage.to_dict(), ensure_ascii=False),
-                json.dumps(run_meta, ensure_ascii=False),
-                run.started_at,
-                run.updated_at,
-                run.completed_at,
-                run.cancel_requested,
-                run.cancelled_at,
-                run.lease_owner,
-                run.lease_expires_at,
-                run.attempts,
-            )
+            if single_active:
+                # Serialize the check+insert per session. Without the advisory
+                # lock two concurrent requests could both observe "no active run"
+                # and race two runs onto the same session-level PII vault.
+                async with conn.transaction():
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext($1))",
+                        run.session_id,
+                    )
+                    active = await conn.fetchval(
+                        """
+                        SELECT 1
+                        FROM harness_runs
+                        WHERE session_id = $1
+                          AND status IN ('pending', 'running', 'waiting_approval')
+                        LIMIT 1
+                        """,
+                        run.session_id,
+                    )
+                    if active is not None:
+                        raise ConcurrencyConflictError(
+                            f"Session '{run.session_id}' already has an active run",
+                            code="SESSION_BUSY",
+                        )
+                    await self._insert_run(conn, run, run_meta)
+            else:
+                await self._insert_run(conn, run, run_meta)
         return run
+
+    async def _insert_run(self, conn: Any, run: RunState, run_meta: dict[str, Any]) -> None:
+        await conn.execute(
+            """
+            INSERT INTO harness_runs (
+                run_id, session_id, status, model, current_step, version,
+                input_text, final_output, error_code, error_message,
+                usage_json, metadata, started_at, updated_at, completed_at,
+                cancel_requested, cancelled_at, lease_owner, lease_expires_at, attempts
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16, $17, $18, $19, $20)
+            """,
+            run.run_id,
+            run.session_id,
+            run.status.value,
+            run.model,
+            run.current_step,
+            run.version,
+            run.input_text,
+            run.final_output,
+            run.error_code,
+            run.error_message,
+            json.dumps(run.usage.to_dict(), ensure_ascii=False),
+            json.dumps(run_meta, ensure_ascii=False),
+            run.started_at,
+            run.updated_at,
+            run.completed_at,
+            run.cancel_requested,
+            run.cancelled_at,
+            run.lease_owner,
+            run.lease_expires_at,
+            run.attempts,
+        )
 
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
         now = utc_now()

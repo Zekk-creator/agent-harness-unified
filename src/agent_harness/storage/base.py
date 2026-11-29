@@ -9,6 +9,7 @@ from typing import Any
 from agent_harness.core.types import (
     ApiKey,
     IdempotencyRecord,
+    TenantAgentGrant,
     TenantQuota,
     TenantUsage,
     ApprovalDecision,
@@ -209,6 +210,20 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def list_tenant_quotas(self) -> list[TenantQuota]: ...
+
+    # --- Tenant Agent allowlist ---
+    @abstractmethod
+    async def list_tenant_agent_grants(self, tenant_id: str) -> list[TenantAgentGrant]: ...
+
+    @abstractmethod
+    async def upsert_tenant_agent_grant(
+        self, grant: TenantAgentGrant
+    ) -> TenantAgentGrant: ...
+
+    @abstractmethod
+    async def delete_tenant_agent_grants(
+        self, tenant_id: str, agent_id: str | None = None
+    ) -> int: ...
 
     @abstractmethod
     async def increment_rate_limit(

@@ -35,6 +35,7 @@ from agent_harness.core.types import (
     RunState,
     RunStatus,
     Session,
+    TenantAgentGrant,
     TenantQuota,
     ToolInvocation,
     utc_now,
@@ -484,6 +485,37 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
             except Exception:
                 pass
             await admin.close()
+
+    async def test_tenant_agent_grants_roundtrip(self) -> None:
+        first = await self.storage.upsert_tenant_agent_grant(
+            TenantAgentGrant(tenant_id="acme", agent_id="ops", versions=("1",))
+        )
+        await self.storage.upsert_tenant_agent_grant(
+            TenantAgentGrant(tenant_id="acme", agent_id="other", enabled=False)
+        )
+        await self.storage.upsert_tenant_agent_grant(
+            TenantAgentGrant(tenant_id="globex", agent_id="ops")
+        )
+        updated = await self.storage.upsert_tenant_agent_grant(
+            TenantAgentGrant(tenant_id="acme", agent_id="ops", versions=("1", "2"))
+        )
+        self.assertEqual(updated.created_at, first.created_at)
+        self.assertEqual(updated.versions, ("1", "2"))
+
+        grants = await self.storage.list_tenant_agent_grants("acme")
+        self.assertEqual([grant.agent_id for grant in grants], ["ops", "other"])
+        self.assertTrue(grants[0].enabled)
+        self.assertFalse(grants[1].enabled)
+
+        self.assertEqual(
+            await self.storage.delete_tenant_agent_grants("acme", "ops"), 1
+        )
+        self.assertEqual(
+            [grant.agent_id for grant in await self.storage.list_tenant_agent_grants("acme")],
+            ["other"],
+        )
+        self.assertEqual(await self.storage.delete_tenant_agent_grants("acme"), 1)
+        self.assertEqual(await self.storage.list_tenant_agent_grants("acme"), [])
 
     async def test_agent_spec_session_snapshot_roundtrip(self) -> None:
         snapshot = {

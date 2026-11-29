@@ -31,6 +31,7 @@ from agent_harness.core.types import (
     ApiKey,
     IdempotencyRecord,
     TenantQuota,
+    TenantAgentGrant,
     TenantUsage,
     ToolInvocation,
     TraceSpan,
@@ -981,6 +982,60 @@ class PostgresStorage(StorageBackend):
             )
         return [self._row_to_tenant_quota(row) for row in rows]
 
+    async def list_tenant_agent_grants(self, tenant_id: str) -> list[TenantAgentGrant]:
+        async with self._acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT tenant_id, agent_id, versions, enabled, created_at, updated_at
+                FROM harness_tenant_agents
+                WHERE tenant_id = $1
+                ORDER BY agent_id
+                """,
+                tenant_id,
+            )
+        return [self._row_to_tenant_agent_grant(row) for row in rows]
+
+    async def upsert_tenant_agent_grant(
+        self, grant: TenantAgentGrant
+    ) -> TenantAgentGrant:
+        async with self._admin_acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO harness_tenant_agents (
+                    tenant_id, agent_id, versions, enabled, created_at, updated_at
+                )
+                VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+                ON CONFLICT (tenant_id, agent_id) DO UPDATE
+                SET versions = EXCLUDED.versions,
+                    enabled = EXCLUDED.enabled,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING tenant_id, agent_id, versions, enabled, created_at, updated_at
+                """,
+                grant.tenant_id,
+                grant.agent_id,
+                json.dumps(list(grant.versions), ensure_ascii=False),
+                grant.enabled,
+                grant.created_at,
+                grant.updated_at,
+            )
+        return self._row_to_tenant_agent_grant(row)
+
+    async def delete_tenant_agent_grants(
+        self, tenant_id: str, agent_id: str | None = None
+    ) -> int:
+        async with self._admin_acquire() as conn:
+            rows = await conn.fetch(
+                """
+                DELETE FROM harness_tenant_agents
+                WHERE tenant_id = $1
+                  AND ($2::text IS NULL OR agent_id = $2)
+                RETURNING agent_id
+                """,
+                tenant_id,
+                agent_id,
+            )
+        return len(rows)
+
     async def increment_rate_limit(
         self, tenant_id: str, window_start: datetime
     ) -> int:
@@ -1549,6 +1604,18 @@ class PostgresStorage(StorageBackend):
             max_concurrent_runs=int(row["max_concurrent_runs"]),
             max_requests_per_minute=int(row["max_requests_per_minute"]),
             max_tokens_per_day=int(row["max_tokens_per_day"]),
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_tenant_agent_grant(row: Any) -> TenantAgentGrant:
+        versions = _decode_jsonb(row["versions"], []) or []
+        return TenantAgentGrant(
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            versions=tuple(str(version) for version in versions),
+            enabled=bool(row["enabled"]),
+            created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
 

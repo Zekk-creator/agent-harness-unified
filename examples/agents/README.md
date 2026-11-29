@@ -37,6 +37,14 @@ Or run once from the CLI:
 harness run --agent ops-copilot --role ops "Calculate 2+2"
 ```
 
+Tenant allowlist and snapshot audit:
+
+```bash
+harness set-agent-policy --tenant acme --agent ops-copilot --version 1
+harness show-agent-policy --tenant acme
+curl http://localhost:8000/v1/sessions/{session_id}/agent
+```
+
 Semantics:
 
 - `agent_version` omitted → newest registered version; the session then pins it.

@@ -309,6 +309,28 @@ class TenantQuota:
 
 
 @dataclass
+class TenantAgentGrant:
+    """租户级 Agent 白名单条目；versions 为空表示允许该 Agent 的所有版本。"""
+
+    tenant_id: str
+    agent_id: str
+    versions: tuple[str, ...] = ()
+    enabled: bool = True
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "agent_id": self.agent_id,
+            "versions": list(self.versions),
+            "enabled": self.enabled,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass
 class TenantUsage:
     tenant_id: str
     usage_date: date

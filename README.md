@@ -6,7 +6,8 @@
 ## 核心能力
 
 - **AgentSpec 契约**：业务提交不可变、版本化 `AgentSpec`（prompt/tools/model/roles/预算），
-  底座校验、解析并在 Session 固定快照；未绑定 AgentSpec 的会话保持旧的 inline 配置。
+  底座校验、解析并在 Session 固定快照；支持租户级 allowlist 与会话快照审计；
+  未绑定 AgentSpec 的会话保持旧的 inline 配置。
 - **执行模型**：Session（会话）+ Run（单次任务）分离；ReAct 循环，支持 SSE 流式输出与断点恢复。
 - **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
 - **可取消与配额**：`POST /v1/runs/{id}/cancel` 协作式取消（含 `run.cancelled` 事件）；
@@ -60,7 +61,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–016（015 租约 fencing token，016 Session AgentSpec 快照）
+├── migrations/                  # 001–017（015 租约 fencing，016 Session 快照，017 租户 Agent 白名单）
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -78,7 +79,7 @@ agent-harness-unified/
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
 ├── examples/agents/             # AgentSpec entry point 示例
-└── tests/                       # 130 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
+└── tests/                       # 138 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
 ```
 
 ## 快速开始
@@ -162,6 +163,32 @@ curl -X POST http://localhost:8000/v1/sessions \
 - CLI 也可直接绑定：`harness run --agent ops-copilot --role ops "计算 2+2"`；
 - 完整示例见 `examples/agents/`。
 
+### 租户级白名单
+
+租户没有策略行时保持 allow-all；首次 `set-agent-policy` 后该租户进入 allowlist 模式，
+未列出的 Agent 在发现接口中不可见、创建会话返回 `403 AGENT_SPEC_TENANT_DENIED`。
+
+```bash
+# 允许所有版本：不传 --version
+harness set-agent-policy --tenant acme --agent ops-copilot
+# 只允许 v1/v2
+harness set-agent-policy --tenant acme --agent ops-copilot --version 1 --version 2
+harness show-agent-policy --tenant acme
+harness clear-agent-policy --tenant acme
+```
+
+`--disable` 可保留行但拒绝访问；删除最后一行后恢复 allow-all。
+`/v1/agents` 与 `/v1/agents/{id}` 会按租户策略过滤，未授权 Agent 返回 404。
+
+### 会话快照审计
+
+```bash
+curl http://localhost:8000/v1/sessions/{session_id}/agent
+```
+
+返回该会话固定的 `agent_id`/`agent_version`/`agent_spec_hash` 及完整 `spec`/`resolved`
+快照；legacy 会话返回 `{"agent": null}`。访问权限复用 session 的租户/用户校验。
+
 ## 关键配置
 
 | 变量 | 默认值 | 作用 |
@@ -188,6 +215,12 @@ curl -X POST http://localhost:8000/v1/sessions \
 curl http://localhost:8000/v1/agents
 curl http://localhost:8000/v1/agents/ops-copilot
 curl "http://localhost:8000/v1/agents/ops-copilot?version=1"
+```
+
+查看某个会话固定的 Agent 快照：
+
+```bash
+curl http://localhost:8000/v1/sessions/{session_id}/agent
 ```
 
 创建会话（可选白名单与角色）：
@@ -549,6 +582,7 @@ async def sync_order(order_id: str) -> dict[str, str]:
 1. **存储查询**：session/run/messages/approvals/checkpoints/traces/artifacts 等读取支持
    `tenant_id=` 条件；API 对请求租户传入该条件，跨租户直接返回 404。
 2. **PostgreSQL RLS**：`014_rls_tenant_isolation.sql` 对 13 张表启用 Row-Level Security，
+   `017_tenant_agent_allowlist.sql` 为新表 `harness_tenant_agents` 追加策略，共 14 张表；
    策略读取 `current_setting('app.tenant_id', true)`。
    - 迁移不 `FORCE` RLS，表 owner 仍可跑迁移/维护；
    - 生产 API 使用非 owner 角色，连接池获取连接时自动执行
@@ -558,6 +592,7 @@ async def sync_order(order_id: str) -> dict[str, str]:
      harness rls-setup --role harness_app --password '...'
      HARNESS_POSTGRES_APP_DSN=postgresql://harness_app:...@host/db harness serve
      ```
+   - 新增表（如 017 的 `harness_tenant_agents`）后需重跑 `rls-setup`，或手工给 app 角色补授权。
    - 不配置 `HARNESS_POSTGRES_APP_DSN` 时使用 owner 连接池（开发模式，RLS 被绕过）；
    - worker 用 owner/bypass 连接池跨租户 claim，执行 run 时切换 tenant context；
    - API 租户上下文来自认证主体；生产环境应开启 `HARNESS_AUTH_REQUIRED=true`，
@@ -616,7 +651,7 @@ python scripts/load_test.py --base-url http://127.0.0.1:8000 \
 ```
 
 自动化回归包含：并发 run、worker 租约独占/过期回收/旧 worker fencing、provider 故障失败状态、
-run 级消息上下文、AgentSpec 契约/发现/CLI、迁移重放。
+run 级消息上下文、AgentSpec 契约/发现/CLI、租户 Agent 白名单、快照审计、迁移重放。
 
 ## 测试
 
@@ -633,7 +668,8 @@ uv run ruff check src tests
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
 `harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
-`harness_tenant_quotas`、`harness_tenant_usage`、`harness_rate_limit_windows`、`harness_idempotency_keys`。
+`harness_tenant_quotas`、`harness_tenant_usage`、`harness_tenant_agents`、
+`harness_rate_limit_windows`、`harness_idempotency_keys`。
 
 ## 已知边界
 
@@ -642,11 +678,15 @@ uv run ruff check src tests
 - API 层支持 per-tenant DB API Key（推荐）和 legacy 全局 Key；DB Key 的租户/角色由密钥绑定。
   legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
 - AgentSpec 目前是进程内 registry + entry point：只有只读发现 API（`GET /v1/agents`），
-  没有写接口、数据库目录或租户级 allowlist；新增/升级业务包需要重启进程。
-  `agent_version` 省略时按最后注册版本，不做 semver 排序。
-- `/v1/agents` 是进程级全局视图，尚未按租户过滤；需要多租户 Agent 目录时再补 allowlist。
-- Session 快照存 JSONB（含 prompt/tools/model/limits），API 只返回 `agent_id`/`agent_version`/
-  `agent_spec_hash`，不返回完整快照；`AgentSpec.metadata` 未加密，不要放密钥。
+  没有写接口或数据库目录；租户 allowlist 通过 `harness set-agent-policy` 管理。
+  新增/升级业务包需要重启进程；`agent_version` 省略时按最后注册版本，不做 semver 排序。
+- 租户 allowlist 无策略行时 allow-all；首次设置后进入 allowlist 模式，未列出的 Agent 不可见。
+  发现接口和会话创建都会校验策略；owner/CLI 写入绕过 RLS，app 角色读取受策略约束。
+- allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
+  需要完全禁用 inline 会话时，应在网关/认证层另加控制。
+- Session 快照存 JSONB（含 prompt/tools/model/limits）；`GET /v1/sessions/{id}` 只返回
+  `agent_id`/`agent_version`/`agent_spec_hash`，完整快照通过
+  `GET /v1/sessions/{id}/agent` 查看（受会话权限保护）。`AgentSpec.metadata` 未加密，不要放密钥。
 - 绑定 AgentSpec 的会话拒绝 run 级 `model`/`temperature` 覆盖；要调整请发布新 spec 版本。
 - `AgentSpec.required_roles` 的可信度取决于认证：开发/legacy 模式下角色由调用方自报，
   生产环境应开启 `HARNESS_AUTH_REQUIRED=true`。

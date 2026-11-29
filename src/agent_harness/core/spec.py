@@ -19,6 +19,7 @@ from agent_harness.core.errors import (
     AgentSpecNotFoundError,
     AgentSpecRoleDeniedError,
 )
+from agent_harness.core.types import TenantAgentGrant
 from agent_harness.tools.registry import ToolRegistry
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -268,6 +269,43 @@ class ResolvedAgent:
             "agent_spec": self.snapshot(),
             "agent_spec_hash": self.snapshot_hash,
         }
+
+
+@dataclass(frozen=True)
+class TenantAgentPolicy:
+    """Tenant allowlist snapshot.
+
+    No grants means "legacy allow-all". Any grant (even disabled) activates the
+    allowlist, so unknown agents are denied until explicitly granted.
+    """
+
+    grants: Mapping[str, TenantAgentGrant] = field(default_factory=dict)
+
+    @classmethod
+    def from_grants(cls, grants: Sequence[TenantAgentGrant]) -> "TenantAgentPolicy":
+        return cls(grants={grant.agent_id: grant for grant in grants})
+
+    @property
+    def active(self) -> bool:
+        return bool(self.grants)
+
+    def is_allowed(self, agent_id: str, version: str) -> bool:
+        if not self.active:
+            return True
+        grant = self.grants.get(agent_id)
+        if grant is None or not grant.enabled:
+            return False
+        return not grant.versions or version in grant.versions
+
+    def visible_versions(self, agent_id: str, versions: Sequence[str]) -> list[str]:
+        if not self.active:
+            return list(versions)
+        grant = self.grants.get(agent_id)
+        if grant is None or not grant.enabled:
+            return []
+        if not grant.versions:
+            return list(versions)
+        return [version for version in versions if version in grant.versions]
 
 
 class AgentSpecRegistry:

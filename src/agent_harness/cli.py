@@ -19,7 +19,13 @@ from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
 from agent_harness.core.spec import resolve_agent_spec
 from agent_harness.rls import setup_rls_role
-from agent_harness.core.types import ApiKey, Session, TenantQuota, utc_now
+from agent_harness.core.types import (
+    ApiKey,
+    Session,
+    TenantAgentGrant,
+    TenantQuota,
+    utc_now,
+)
 from agent_harness.server.app import create_app
 from agent_harness.server.deps import build_container
 from agent_harness.storage.postgres import PostgresStorage
@@ -257,6 +263,105 @@ def show_quota_command(tenant: str | None) -> None:
             str(getattr(usage, "runs_count", 0)),
         )
     console.print(table)
+
+
+@cli.command("set-agent-policy")
+@click.option("--tenant", required=True, help="Tenant id.")
+@click.option("--agent", "agent_id", required=True, help="AgentSpec id to grant.")
+@click.option(
+    "--version",
+    "versions",
+    multiple=True,
+    help="Allowed version (repeatable). Omit to allow all versions.",
+)
+@click.option("--disable", is_flag=True, default=False, help="Keep the row but deny access.")
+def set_agent_policy_command(
+    tenant: str, agent_id: str, versions: tuple[str, ...], disable: bool
+) -> None:
+    """Grant a tenant access to an AgentSpec (creates an allowlist on first use)."""
+    if any(not version.strip() for version in versions):
+        raise click.BadParameter("versions must be non-empty strings")
+    settings = load_settings()
+    grant = TenantAgentGrant(
+        tenant_id=tenant,
+        agent_id=agent_id,
+        versions=tuple(version.strip() for version in versions),
+        enabled=not disable,
+    )
+
+    async def _run() -> TenantAgentGrant:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            return await storage.upsert_tenant_agent_grant(grant)
+        finally:
+            await storage.close()
+
+    saved = asyncio.run(_run())
+    scope = ", ".join(saved.versions) if saved.versions else "all versions"
+    console.print(
+        f"[green]Agent policy saved[/] tenant={saved.tenant_id} agent={saved.agent_id} "
+        f"versions={scope} enabled={saved.enabled}"
+    )
+
+
+@cli.command("show-agent-policy")
+@click.option("--tenant", required=True, help="Tenant id.")
+def show_agent_policy_command(tenant: str) -> None:
+    """Show a tenant's AgentSpec allowlist."""
+    settings = load_settings()
+
+    async def _run() -> list[TenantAgentGrant]:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            return await storage.list_tenant_agent_grants(tenant)
+        finally:
+            await storage.close()
+
+    grants = asyncio.run(_run())
+    if not grants:
+        console.print(
+            f"[yellow]No Agent allowlist for tenant {tenant}; all agents are allowed.[/]"
+        )
+        return
+    table = Table(title=f"Agent Allowlist · {tenant}")
+    for column in ("Agent", "Versions", "Enabled", "Updated"):
+        table.add_column(column)
+    for grant in grants:
+        table.add_row(
+            grant.agent_id,
+            ", ".join(grant.versions) if grant.versions else "all",
+            str(grant.enabled),
+            grant.updated_at.isoformat(),
+        )
+    console.print(table)
+
+
+@cli.command("clear-agent-policy")
+@click.option("--tenant", required=True, help="Tenant id.")
+@click.option("--agent", "agent_id", default=None, help="Only clear one agent.")
+def clear_agent_policy_command(tenant: str, agent_id: str | None) -> None:
+    """Remove allowlist rows; removing the last row restores legacy allow-all."""
+    settings = load_settings()
+
+    async def _run() -> int:
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn, min_pool_size=1, max_pool_size=2
+        )
+        await storage.initialize()
+        try:
+            return await storage.delete_tenant_agent_grants(tenant, agent_id)
+        finally:
+            await storage.close()
+
+    removed = asyncio.run(_run())
+    target = f"agent={agent_id}" if agent_id else "all agents"
+    console.print(f"[green]Removed {removed} policy row(s)[/] tenant={tenant} {target}")
 
 
 @cli.command("purge")

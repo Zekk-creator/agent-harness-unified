@@ -25,6 +25,7 @@ from agent_harness.core.types import (
     ApiKey,
     IdempotencyRecord,
     TenantQuota,
+    TenantAgentGrant,
     TenantUsage,
     ToolInvocation,
     TraceSpan,
@@ -49,6 +50,7 @@ class InMemoryStorage(StorageBackend):
         self._invocations: dict[tuple[str, str], ToolInvocation] = {}
         self._api_keys: dict[str, ApiKey] = {}
         self._tenant_quotas: dict[str, TenantQuota] = {}
+        self._tenant_agents: dict[tuple[str, str], TenantAgentGrant] = {}
         self._tenant_usage: dict[tuple[str, date], TenantUsage] = {}
         self._rate_windows: dict[tuple[str, datetime], int] = {}
         self._idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
@@ -489,6 +491,41 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             items = [copy.deepcopy(item) for item in self._tenant_quotas.values()]
         return sorted(items, key=lambda item: item.tenant_id)
+
+    async def list_tenant_agent_grants(self, tenant_id: str) -> list[TenantAgentGrant]:
+        async with self._lock:
+            items = [
+                copy.deepcopy(grant)
+                for (grant_tenant, _), grant in self._tenant_agents.items()
+                if grant_tenant == tenant_id
+            ]
+        return sorted(items, key=lambda item: item.agent_id)
+
+    async def upsert_tenant_agent_grant(
+        self, grant: TenantAgentGrant
+    ) -> TenantAgentGrant:
+        async with self._lock:
+            key = (grant.tenant_id, grant.agent_id)
+            existing = self._tenant_agents.get(key)
+            stored = copy.deepcopy(grant)
+            if existing is not None:
+                stored.created_at = existing.created_at
+            stored.updated_at = utc_now()
+            self._tenant_agents[key] = stored
+            return copy.deepcopy(stored)
+
+    async def delete_tenant_agent_grants(
+        self, tenant_id: str, agent_id: str | None = None
+    ) -> int:
+        async with self._lock:
+            victims = [
+                key
+                for key in self._tenant_agents
+                if key[0] == tenant_id and (agent_id is None or key[1] == agent_id)
+            ]
+            for key in victims:
+                self._tenant_agents.pop(key, None)
+            return len(victims)
 
     async def increment_rate_limit(
         self, tenant_id: str, window_start: datetime

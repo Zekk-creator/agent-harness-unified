@@ -141,3 +141,9 @@ class AgentSpecRoleDeniedError(HarnessError):
     """Raised when the caller does not hold a role required by the AgentSpec."""
 
     code = "AGENT_SPEC_ROLE_DENIED"
+
+
+class AgentSpecTenantDeniedError(HarnessError):
+    """Raised when the tenant's Agent allowlist does not permit this spec."""
+
+    code = "AGENT_SPEC_TENANT_DENIED"

@@ -19,6 +19,7 @@ from agent_harness.core.errors import (
     AgentSpecError,
     AgentSpecNotFoundError,
     AgentSpecRoleDeniedError,
+    AgentSpecTenantDeniedError,
     ApprovalExpiredError,
     ApprovalSelfReviewError,
     ConcurrencyConflictError,
@@ -28,7 +29,7 @@ from agent_harness.core.errors import (
     TenantQuotaExceededError,
     TenantRateLimitError,
 )
-from agent_harness.core.spec import resolve_agent_spec
+from agent_harness.core.spec import TenantAgentPolicy, resolve_agent_spec
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalStatus,
@@ -103,6 +104,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if principal:
             return str(principal["tenant_id"])
         return request.headers.get("X-Tenant-Id")
+
+    async def tenant_agent_policy(tenant_id: str | None) -> TenantAgentPolicy:
+        if not tenant_id:
+            return TenantAgentPolicy()
+        with tenant_context(tenant_id):
+            grants = await app_container.storage.list_tenant_agent_grants(tenant_id)
+        return TenantAgentPolicy.from_grants(grants)
 
     async def get_session_for_request(session_id: str, request: Request):
         tenant = request_tenant(request)
@@ -551,7 +559,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         status_code = 400
         if isinstance(exc, AgentSpecNotFoundError):
             status_code = 404
-        elif isinstance(exc, AgentSpecRoleDeniedError):
+        elif isinstance(exc, (AgentSpecRoleDeniedError, AgentSpecTenantDeniedError)):
             status_code = 403
         return JSONResponse(
             status_code=status_code,
@@ -603,40 +611,62 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     # --- Agents (discovery only; specs are registered via entry points) ---
     @app.get("/v1/agents")
-    async def list_agents() -> dict[str, Any]:
+    async def list_agents(request: Request) -> dict[str, Any]:
         registry = app_container.agent_registry
+        policy = await tenant_agent_policy(request_tenant(request))
+        visible = [
+            spec
+            for spec in registry.list_specs()
+            if policy.is_allowed(spec.agent_id, spec.version)
+        ]
+        latest: dict[str, str] = {}
+        for spec in visible:
+            latest[spec.agent_id] = spec.version
         return {
             "agents": [
                 {
                     **spec.public_dict(),
-                    "latest": registry.latest_version(spec.agent_id) == spec.version,
+                    "latest": latest.get(spec.agent_id) == spec.version,
                 }
-                for spec in registry.list_specs()
+                for spec in visible
             ]
         }
 
     @app.get("/v1/agents/{agent_id}")
-    async def get_agent(agent_id: str, version: str | None = None) -> dict[str, Any]:
+    async def get_agent(
+        agent_id: str, request: Request, version: str | None = None
+    ) -> dict[str, Any]:
         registry = app_container.agent_registry
-        latest = registry.latest_version(agent_id)
-        if version is not None:
-            spec = registry.get(agent_id, version)
-            return {
-                "agent": {**spec.public_dict(), "latest": spec.version == latest},
-                "latest_version": latest,
-            }
-        specs = registry.versions(agent_id)
-        if not specs:
+        policy = await tenant_agent_policy(request_tenant(request))
+        visible = [
+            spec
+            for spec in registry.versions(agent_id)
+            if policy.is_allowed(spec.agent_id, spec.version)
+        ]
+        if not visible:
+            # Hide registered-but-not-granted agents from this tenant.
             raise AgentSpecNotFoundError(
                 f"AgentSpec '{agent_id}' is not registered",
                 details={"agent_id": agent_id},
             )
+        latest = visible[-1].version
+        if version is not None:
+            spec = registry.get(agent_id, version)
+            if not policy.is_allowed(spec.agent_id, spec.version):
+                raise AgentSpecNotFoundError(
+                    f"AgentSpec '{agent_id}@{version}' is not registered",
+                    details={"agent_id": agent_id, "version": version},
+                )
+            return {
+                "agent": {**spec.public_dict(), "latest": spec.version == latest},
+                "latest_version": latest,
+            }
         return {
             "agent_id": agent_id,
             "latest_version": latest,
             "versions": [
                 {**spec.public_dict(), "latest": spec.version == latest}
-                for spec in specs
+                for spec in visible
             ],
         }
 
@@ -661,6 +691,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         agent_id = req.agent_id
         agent_version = req.agent_version
+        session_tenant = request_tenant(request) or req.tenant_id
         session_fields: dict[str, Any] = {
             "system_prompt": req.system_prompt,
             "allowed_tools": req.allowed_tools,
@@ -674,6 +705,17 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             raise AgentSpecError("agent_version requires agent_id")
         if agent_id:
             spec = app_container.agent_registry.get(agent_id, agent_version)
+            policy = await tenant_agent_policy(session_tenant)
+            if not policy.is_allowed(spec.agent_id, spec.version):
+                raise AgentSpecTenantDeniedError(
+                    f"AgentSpec '{spec.agent_id}@{spec.version}' is not allowed for "
+                    f"tenant '{session_tenant}'",
+                    details={
+                        "agent_id": spec.agent_id,
+                        "version": spec.version,
+                        "tenant_id": session_tenant,
+                    },
+                )
             resolved = resolve_agent_spec(
                 spec,
                 tool_registry=app_container.tool_registry,
@@ -684,7 +726,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             title = title or spec.description or spec.agent_id
 
         session = Session(
-            tenant_id=request_tenant(request) or req.tenant_id,
+            tenant_id=session_tenant,
             user_id=user_id,
             title=title,
             user_roles=user_roles,
@@ -753,6 +795,24 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         session = await get_session_for_request(session_id, request)
         messages = await app_container.storage.list_messages(session_id)
         return {**session.to_dict(), "messages": [m.to_dict() for m in messages]}
+
+    @app.get("/v1/sessions/{session_id}/agent")
+    async def get_session_agent(session_id: str, request: Request) -> dict[str, Any]:
+        """Return the pinned AgentSpec snapshot used by this session."""
+        session = await get_session_for_request(session_id, request)
+        if not session.agent_id:
+            return {"session_id": session_id, "agent": None}
+        snapshot = session.agent_spec or {}
+        return {
+            "session_id": session_id,
+            "agent": {
+                "agent_id": session.agent_id,
+                "agent_version": session.agent_version,
+                "agent_spec_hash": session.agent_spec_hash,
+                "spec": snapshot.get("spec"),
+                "resolved": snapshot.get("resolved"),
+            },
+        }
 
     # --- Runs ---
     @app.post("/v1/runs/async", status_code=202)

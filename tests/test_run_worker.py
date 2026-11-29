@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from agent_harness.config import HarnessSettings
 from agent_harness.core.engine import AgentRuntime
+from agent_harness.core.errors import ConcurrencyConflictError
 from agent_harness.core.types import RunStatus, Session
 from agent_harness.core.worker import RunWorker
 from agent_harness.providers.base import ModelResponse
@@ -59,6 +60,7 @@ class TestRunWorker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(finished.final_output, "worker-done")
         self.assertIsNone(finished.lease_owner)
         self.assertIsNone(finished.lease_expires_at)
+        self.assertIsNone(finished.lease_token)
         self.assertEqual(finished.attempts, 1)
 
     async def test_claim_is_exclusive(self) -> None:
@@ -74,10 +76,40 @@ class TestRunWorker(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(first)
         self.assertEqual(first.run_id, queued.run_id)
         self.assertEqual(first.lease_owner, "worker-a")
+        self.assertIsNotNone(first.lease_token)
         self.assertIsNone(await storage.claim_pending_run("worker-b", 30))
-        await storage.release_run_lease(queued.run_id, "worker-a")
+        await storage.release_run_lease(queued.run_id, "worker-a", first.lease_token)
         loaded = await storage.get_run(queued.run_id)
         self.assertIsNone(loaded.lease_owner)
+        self.assertIsNone(loaded.lease_token)
+
+    async def test_stale_worker_cannot_write_after_reclaim(self) -> None:
+        storage = InMemoryStorage()
+        runtime = AgentRuntime(
+            provider=MockProvider(), storage=storage, tool_registry=ToolRegistry()
+        )
+        session = await storage.create_session(Session(title="fencing"))
+        queued = await runtime.enqueue_run(
+            session_id=session.session_id, user_input="fencing"
+        )
+        stale = await storage.claim_pending_run("worker-a", 0)
+        self.assertIsNotNone(stale)
+        await asyncio.sleep(0.02)
+        fresh = await storage.claim_pending_run("worker-b", 30)
+        self.assertIsNotNone(fresh)
+        self.assertNotEqual(stale.lease_token, fresh.lease_token)
+
+        fresh.current_step = 1
+        await storage.update_run(fresh)
+
+        stale.current_step = 99
+        with self.assertRaises(ConcurrencyConflictError):
+            await storage.update_run(stale)
+
+        await storage.release_run_lease(queued.run_id, "worker-a", stale.lease_token)
+        loaded = await storage.get_run(queued.run_id)
+        self.assertEqual(loaded.lease_owner, "worker-b")
+        self.assertEqual(loaded.current_step, 1)
 
 
 class TestAsyncRunAPI(unittest.TestCase):
@@ -123,6 +155,38 @@ class TestAsyncRunAPI(unittest.TestCase):
         loaded = asyncio.run(storage.get_run(queued["run_id"]))
         self.assertEqual(loaded.status, RunStatus.COMPLETED)
         self.assertEqual(loaded.final_output, "async-done")
+
+
+class _ExplodingRuntime:
+    async def stream_existing_run(self, *, run_id: str):
+        raise RuntimeError("provider exploded")
+        yield  # pragma: no cover
+
+
+class TestStaleWorker(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_worker_does_not_mark_new_owners_run_failed(self) -> None:
+        storage = InMemoryStorage()
+        runtime = AgentRuntime(
+            provider=MockProvider(), storage=storage, tool_registry=ToolRegistry()
+        )
+        session = await storage.create_session(Session(title="lost-lease"))
+        queued = await runtime.enqueue_run(
+            session_id=session.session_id, user_input="lost lease"
+        )
+        stale = await storage.claim_pending_run("worker-a", 0)
+        self.assertIsNotNone(stale)
+        await asyncio.sleep(0.02)
+        fresh = await storage.claim_pending_run("worker-b", 30)
+        self.assertIsNotNone(fresh)
+
+        worker = RunWorker(_ExplodingRuntime(), storage, worker_id="worker-a")
+        await worker._execute(stale)
+
+        loaded = await storage.get_run(queued.run_id)
+        self.assertEqual(loaded.status, RunStatus.RUNNING)
+        self.assertEqual(loaded.lease_owner, "worker-b")
+        self.assertEqual(loaded.lease_token, fresh.lease_token)
+        self.assertIsNone(loaded.error_code)
 
 
 if __name__ == "__main__":

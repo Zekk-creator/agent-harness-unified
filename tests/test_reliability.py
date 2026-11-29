@@ -40,12 +40,21 @@ class TestLeaseRenewal(unittest.IsolatedAsyncioTestCase):
         )
         claimed = await storage.claim_pending_run("worker-a", 30)
         self.assertIsNotNone(claimed)
+        token = claimed.lease_token
+        self.assertIsNotNone(token)
         before = claimed.lease_expires_at
 
-        self.assertTrue(await storage.renew_run_lease(queued.run_id, "worker-a", 120))
+        self.assertTrue(
+            await storage.renew_run_lease(queued.run_id, "worker-a", token, 120)
+        )
         renewed = await storage.get_run(queued.run_id)
         self.assertGreater(renewed.lease_expires_at, before)
-        self.assertFalse(await storage.renew_run_lease(queued.run_id, "worker-b", 120))
+        self.assertFalse(
+            await storage.renew_run_lease(queued.run_id, "worker-b", token, 120)
+        )
+        self.assertFalse(
+            await storage.renew_run_lease(queued.run_id, "worker-a", "stale-token", 120)
+        )
 
 
 class TestMaintenance(unittest.IsolatedAsyncioTestCase):

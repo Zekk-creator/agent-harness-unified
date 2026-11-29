@@ -382,7 +382,9 @@ class AgentRuntime:
             approved_ids.add(approval.tool_call_id)
         elif approval.status == ApprovalStatus.REJECTED:
             # 注入驳回消息并把该调用移出待执行队列；重试时按 tool_call_id 去重
-            existing_messages = await self.storage.list_messages(run_state.session_id)
+            existing_messages = await self.storage.list_run_context_messages(
+                run_state.session_id, run_state.run_id
+            )
             already_notified = any(
                 msg.role == Role.TOOL and msg.tool_call_id == approval.tool_call_id
                 for msg in existing_messages
@@ -556,7 +558,11 @@ class AgentRuntime:
                     step = run_state.current_step
                     mw_ctx = MiddlewareContext(run_state=run_state, step=step, pii_vault=vault)
 
-                    history = await self.storage.list_messages(run_state.session_id)
+                    # 以本 run 的输入消息为界重建上下文：包含此前历史与本 run
+                    # 自己的消息，不吸收输入之后其他 run 的输出，重跑可复现。
+                    history = await self.storage.list_run_context_messages(
+                        run_state.session_id, run_state.run_id
+                    )
                     snapshot = await self._build_context_with_summary(
                         session=session,
                         run_state=run_state,
@@ -784,7 +790,9 @@ class AgentRuntime:
         )
 
         # 崩溃恢复去重：已经有 tool 响应的调用不再重复执行
-        existing_messages = await self.storage.list_messages(run_state.session_id)
+        existing_messages = await self.storage.list_run_context_messages(
+            run_state.session_id, run_state.run_id
+        )
         completed_tool_messages = {
             msg.tool_call_id: msg
             for msg in existing_messages

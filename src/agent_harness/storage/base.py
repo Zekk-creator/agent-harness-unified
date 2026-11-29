@@ -67,6 +67,12 @@ class StorageBackend(ABC):
     @abstractmethod
     async def list_messages(self, session_id: str) -> list[Message]: ...
 
+    @abstractmethod
+    async def get_run_input_message(self, session_id: str, run_id: str) -> Message | None: ...
+
+    @abstractmethod
+    async def list_run_context_messages(self, session_id: str, run_id: str) -> list[Message]: ...
+
     # --- Runs & Checkpoints ---
     @abstractmethod
     async def create_run(self, run: RunState) -> RunState: ...
@@ -174,11 +180,11 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def renew_run_lease(
-        self, run_id: str, worker_id: str, lease_seconds: int
+        self, run_id: str, worker_id: str, lease_token: str, lease_seconds: int
     ) -> bool: ...
 
     @abstractmethod
-    async def release_run_lease(self, run_id: str, worker_id: str) -> None: ...
+    async def release_run_lease(self, run_id: str, worker_id: str, lease_token: str) -> None: ...
 
     # --- API idempotency ---
     @abstractmethod

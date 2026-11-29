@@ -205,6 +205,7 @@ class InMemoryStorage(StorageBackend):
             if session_id not in self._sessions:
                 raise NotFoundError(f"Session '{session_id}' not found")
             stored = copy.deepcopy(message)
+            stored.run_id = run_id
             if stored.seq_no is None:
                 stored.seq_no = len(self._messages.get(session_id, [])) + 1
             self._messages.setdefault(session_id, []).append(stored)
@@ -213,6 +214,48 @@ class InMemoryStorage(StorageBackend):
     async def list_messages(self, session_id: str) -> list[Message]:
         async with self._lock:
             return [copy.deepcopy(m) for m in self._messages.get(session_id, [])]
+
+    async def get_run_input_message(self, session_id: str, run_id: str) -> Message | None:
+        async with self._lock:
+            user_messages = [
+                item
+                for item in self._messages.get(session_id, [])
+                if item.run_id == run_id and item.role.value == "user"
+            ]
+            if not user_messages:
+                return None
+            message = min(
+                user_messages,
+                key=lambda item: item.seq_no if item.seq_no is not None else 0,
+            )
+            return copy.deepcopy(message)
+
+    async def list_run_context_messages(self, session_id: str, run_id: str) -> list[Message]:
+        async with self._lock:
+            items = self._messages.get(session_id, [])
+            user_messages = [
+                item
+                for item in items
+                if item.run_id == run_id and item.role.value == "user"
+            ]
+            input_message = (
+                min(
+                    user_messages,
+                    key=lambda item: item.seq_no if item.seq_no is not None else 0,
+                )
+                if user_messages
+                else None
+            )
+            if input_message is None or input_message.seq_no is None:
+                selected = items
+            else:
+                selected = [
+                    item
+                    for item in items
+                    if (item.seq_no is not None and item.seq_no <= input_message.seq_no)
+                    or item.run_id == run_id
+                ]
+            return [copy.deepcopy(item) for item in selected]
 
     async def list_messages_page(
         self,
@@ -382,7 +425,15 @@ class InMemoryStorage(StorageBackend):
                 raise ConcurrencyConflictError(
                     f"Run '{run.run_id}' version mismatch: expected {expected_version}, got {existing.version}"
                 )
+            if run.lease_token is not None and existing.lease_token != run.lease_token:
+                raise ConcurrencyConflictError(
+                    f"Worker lease for run '{run.run_id}' is no longer valid"
+                )
             updated = copy.deepcopy(run)
+            updated.lease_owner = existing.lease_owner
+            updated.lease_expires_at = existing.lease_expires_at
+            updated.lease_token = existing.lease_token
+            updated.attempts = existing.attempts
             updated.version = existing.version + 1
             updated.updated_at = utc_now()
             self._runs[updated.run_id] = updated
@@ -513,12 +564,14 @@ class InMemoryStorage(StorageBackend):
             run.status = RunStatus.RUNNING
             run.lease_owner = worker_id
             run.lease_expires_at = now + timedelta(seconds=lease_seconds)
+            run.lease_token = new_id("lease")
             run.attempts += 1
+            run.version += 1
             run.updated_at = now
             return copy.deepcopy(run)
 
     async def renew_run_lease(
-        self, run_id: str, worker_id: str, lease_seconds: int
+        self, run_id: str, worker_id: str, lease_token: str, lease_seconds: int
     ) -> bool:
         async with self._lock:
             run = self._runs.get(run_id)
@@ -526,6 +579,7 @@ class InMemoryStorage(StorageBackend):
                 run is None
                 or run.status != RunStatus.RUNNING
                 or run.lease_owner != worker_id
+                or run.lease_token != lease_token
             ):
                 return False
             now = utc_now()
@@ -533,12 +587,17 @@ class InMemoryStorage(StorageBackend):
             run.updated_at = now
             return True
 
-    async def release_run_lease(self, run_id: str, worker_id: str) -> None:
+    async def release_run_lease(self, run_id: str, worker_id: str, lease_token: str) -> None:
         async with self._lock:
             run = self._runs.get(run_id)
-            if run is not None and run.lease_owner == worker_id:
+            if (
+                run is not None
+                and run.lease_owner == worker_id
+                and run.lease_token == lease_token
+            ):
                 run.lease_owner = None
                 run.lease_expires_at = None
+                run.lease_token = None
                 run.updated_at = utc_now()
 
     async def request_run_cancel(self, run_id: str) -> bool:

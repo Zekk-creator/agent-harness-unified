@@ -159,6 +159,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
                 "012_data_lifecycle_indexes.sql",
                 "013_approval_workflow.sql",
                 "014_rls_tenant_isolation.sql",
+                "015_run_lease_token.sql",
             ],
         )
 

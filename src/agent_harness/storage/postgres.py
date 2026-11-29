@@ -499,13 +499,62 @@ class PostgresStorage(StorageBackend):
         async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
-                       pinned, metadata, created_at, seq_no
+                SELECT message_id, run_id, role, content, name, tool_call_id,
+                       tool_calls_json, pinned, metadata, created_at, seq_no
                 FROM harness_messages
                 WHERE session_id = $1
                 ORDER BY seq_no ASC
                 """,
                 session_id,
+            )
+        return [self._row_to_message(r) for r in rows]
+
+    async def get_run_input_message(self, session_id: str, run_id: str) -> Message | None:
+        async with self._acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT message_id, run_id, role, content, name, tool_call_id,
+                       tool_calls_json, pinned, metadata, created_at, seq_no
+                FROM harness_messages
+                WHERE session_id = $1 AND run_id = $2 AND role = 'user'
+                ORDER BY seq_no ASC
+                LIMIT 1
+                """,
+                session_id,
+                run_id,
+            )
+        return self._row_to_message(row) if row is not None else None
+
+    async def list_run_context_messages(self, session_id: str, run_id: str) -> list[Message]:
+        """History as of the run's input, plus everything this run produced.
+
+        This keeps retries deterministic: a reclaimed run does not inherit partial
+        output from other runs that started after its input message.
+        """
+        async with self._acquire() as conn:
+            rows = await conn.fetch(
+                """
+                WITH input AS (
+                    SELECT seq_no
+                    FROM harness_messages
+                    WHERE session_id = $1 AND run_id = $2 AND role = 'user'
+                    ORDER BY seq_no ASC
+                    LIMIT 1
+                )
+                SELECT m.message_id, m.run_id, m.role, m.content, m.name,
+                       m.tool_call_id, m.tool_calls_json, m.pinned, m.metadata,
+                       m.created_at, m.seq_no
+                FROM harness_messages m
+                WHERE m.session_id = $1
+                  AND (
+                      NOT EXISTS (SELECT 1 FROM input)
+                      OR m.run_id = $2
+                      OR m.seq_no <= (SELECT seq_no FROM input)
+                  )
+                ORDER BY m.seq_no ASC
+                """,
+                session_id,
+                run_id,
             )
         return [self._row_to_message(r) for r in rows]
 
@@ -520,7 +569,7 @@ class PostgresStorage(StorageBackend):
         async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT m.message_id, m.role, m.content, m.name, m.tool_call_id,
+                SELECT m.message_id, m.run_id, m.role, m.content, m.name, m.tool_call_id,
                        m.tool_calls_json, m.pinned, m.metadata, m.created_at, m.seq_no
                 FROM harness_messages m
                 JOIN harness_sessions s ON s.session_id = m.session_id
@@ -745,95 +794,56 @@ class PostgresStorage(StorageBackend):
             "_pending_approval_id": run.pending_approval_id,
         }
         async with self._acquire() as conn:
-            if expected_version is not None:
-                row = await conn.fetchrow(
-                    """
-                    UPDATE harness_runs
-                    SET status = $2,
-                        model = $3,
-                        current_step = $4,
-                        version = version + 1,
-                        final_output = $5,
-                        error_code = $6,
-                        error_message = $7,
-                        usage_json = $8::jsonb,
-                        metadata = $9::jsonb,
-                        updated_at = $10,
-                        completed_at = $11,
-                        cancel_requested = $12,
-                        cancelled_at = $13,
-                        lease_owner = $14,
-                        lease_expires_at = $15,
-                        attempts = $16
-                    WHERE run_id = $1 AND version = $17
-                    RETURNING version
-                    """,
-                    run.run_id,
-                    run.status.value,
-                    run.model,
-                    run.current_step,
-                    run.final_output,
-                    run.error_code,
-                    run.error_message,
-                    json.dumps(run.usage.to_dict(), ensure_ascii=False),
-                    json.dumps(run_meta, ensure_ascii=False),
-                    now,
-                    run.completed_at,
-                    run.cancel_requested,
-                    run.cancelled_at,
-                    run.lease_owner,
-                    run.lease_expires_at,
-                    run.attempts,
-                    expected_version,
-                )
-                if row is None:
+            # Lease ownership is mutated only by claim/heartbeat/release. Writes
+            # carry the caller's fencing token and are rejected after a reclaim.
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_runs
+                SET status = $2,
+                    model = $3,
+                    current_step = $4,
+                    version = version + 1,
+                    final_output = $5,
+                    error_code = $6,
+                    error_message = $7,
+                    usage_json = $8::jsonb,
+                    metadata = $9::jsonb,
+                    updated_at = $10,
+                    completed_at = $11,
+                    cancel_requested = $12,
+                    cancelled_at = $13
+                WHERE run_id = $1
+                  AND ($14::int IS NULL OR version = $14)
+                  AND ($15::text IS NULL OR lease_token = $15)
+                RETURNING version
+                """,
+                run.run_id,
+                run.status.value,
+                run.model,
+                run.current_step,
+                run.final_output,
+                run.error_code,
+                run.error_message,
+                json.dumps(run.usage.to_dict(), ensure_ascii=False),
+                json.dumps(run_meta, ensure_ascii=False),
+                now,
+                run.completed_at,
+                run.cancel_requested,
+                run.cancelled_at,
+                expected_version,
+                run.lease_token,
+            )
+            if row is None:
+                if run.lease_token is not None:
+                    raise ConcurrencyConflictError(
+                        f"Worker lease for run '{run.run_id}' is no longer valid"
+                    )
+                if expected_version is not None:
                     raise ConcurrencyConflictError(
                         f"Optimistic lock failed for run '{run.run_id}' at expected version {expected_version}"
                     )
-                run.version = int(row["version"])
-            else:
-                row = await conn.fetchrow(
-                    """
-                    UPDATE harness_runs
-                    SET status = $2,
-                        model = $3,
-                        current_step = $4,
-                        version = version + 1,
-                        final_output = $5,
-                        error_code = $6,
-                        error_message = $7,
-                        usage_json = $8::jsonb,
-                        metadata = $9::jsonb,
-                        updated_at = $10,
-                        completed_at = $11,
-                        cancel_requested = $12,
-                        cancelled_at = $13,
-                        lease_owner = $14,
-                        lease_expires_at = $15,
-                        attempts = $16
-                    WHERE run_id = $1
-                    RETURNING version
-                    """,
-                    run.run_id,
-                    run.status.value,
-                    run.model,
-                    run.current_step,
-                    run.final_output,
-                    run.error_code,
-                    run.error_message,
-                    json.dumps(run.usage.to_dict(), ensure_ascii=False),
-                    json.dumps(run_meta, ensure_ascii=False),
-                    now,
-                    run.completed_at,
-                    run.cancel_requested,
-                    run.cancelled_at,
-                    run.lease_owner,
-                    run.lease_expires_at,
-                    run.attempts,
-                )
-                if row is None:
-                    raise NotFoundError(f"Run '{run.run_id}' not found")
-                run.version = int(row["version"])
+                raise NotFoundError(f"Run '{run.run_id}' not found")
+            run.version = int(row["version"])
         run.updated_at = now
         return run
 
@@ -847,7 +857,8 @@ class PostgresStorage(StorageBackend):
                        r.version, r.input_text, r.final_output, r.error_code,
                        r.error_message, r.usage_json, r.metadata, r.started_at,
                        r.updated_at, r.completed_at, r.cancel_requested,
-                       r.cancelled_at, r.lease_owner, r.lease_expires_at, r.attempts
+                       r.cancelled_at, r.lease_owner, r.lease_expires_at,
+                       r.lease_token, r.attempts
                 FROM harness_runs r
                 JOIN harness_sessions s ON s.session_id = r.session_id
                 WHERE r.run_id = $1
@@ -1022,6 +1033,7 @@ class PostgresStorage(StorageBackend):
     async def claim_pending_run(
         self, worker_id: str, lease_seconds: int
     ) -> RunState | None:
+        lease_token = new_id("lease")
         async with self._admin_acquire() as conn:
             row = await conn.fetchrow(
                 """
@@ -1041,7 +1053,9 @@ class PostgresStorage(StorageBackend):
                 UPDATE harness_runs r
                 SET status = 'running',
                     lease_owner = $1,
+                    lease_token = $3,
                     lease_expires_at = NOW() + ($2 * INTERVAL '1 second'),
+                    version = r.version + 1,
                     attempts = r.attempts + 1,
                     updated_at = NOW()
                 FROM candidate c
@@ -1050,39 +1064,50 @@ class PostgresStorage(StorageBackend):
                 """,
                 worker_id,
                 lease_seconds,
+                lease_token,
             )
         return self._row_to_run(row) if row is not None else None
 
     async def renew_run_lease(
-        self, run_id: str, worker_id: str, lease_seconds: int
+        self, run_id: str, worker_id: str, lease_token: str, lease_seconds: int
     ) -> bool:
         async with self._acquire() as conn:
             updated = await conn.fetchval(
                 """
                 UPDATE harness_runs
-                SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+                SET lease_expires_at = NOW() + ($4 * INTERVAL '1 second'),
                     updated_at = NOW()
                 WHERE run_id = $1
                   AND lease_owner = $2
+                  AND lease_token = $3
                   AND status = 'running'
                 RETURNING run_id
                 """,
                 run_id,
                 worker_id,
+                lease_token,
                 lease_seconds,
             )
         return updated is not None
 
-    async def release_run_lease(self, run_id: str, worker_id: str) -> None:
+    async def release_run_lease(
+        self, run_id: str, worker_id: str, lease_token: str
+    ) -> None:
         async with self._acquire() as conn:
             await conn.execute(
                 """
                 UPDATE harness_runs
-                SET lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW()
-                WHERE run_id = $1 AND lease_owner = $2
+                SET lease_owner = NULL,
+                    lease_token = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = NOW()
+                WHERE run_id = $1
+                  AND lease_owner = $2
+                  AND lease_token = $3
                 """,
                 run_id,
                 worker_id,
+                lease_token,
             )
 
     async def request_run_cancel(self, run_id: str) -> bool:
@@ -1395,6 +1420,7 @@ class PostgresStorage(StorageBackend):
         raw_tcs = _decode_jsonb(row["tool_calls_json"], [])
         return Message(
             message_id=row["message_id"],
+            run_id=row["run_id"],
             role=Role(row["role"]),
             content=row["content"],
             name=row["name"],
@@ -1433,6 +1459,7 @@ class PostgresStorage(StorageBackend):
             cancelled_at=row["cancelled_at"],
             lease_owner=row["lease_owner"],
             lease_expires_at=row["lease_expires_at"],
+            lease_token=row["lease_token"],
             attempts=int(row["attempts"]),
         )
 

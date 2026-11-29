@@ -12,6 +12,7 @@ from datetime import timedelta
 import unittest
 import uuid
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import asyncpg
 
@@ -264,18 +265,26 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed.run_id, pending.run_id)
         self.assertEqual(claimed.lease_owner, "worker-a")
+        self.assertIsNotNone(claimed.lease_token)
         self.assertTrue(
-            await self.storage.renew_run_lease(pending.run_id, "worker-a", 120)
+            await self.storage.renew_run_lease(
+                pending.run_id, "worker-a", claimed.lease_token, 120
+            )
         )
         renewed = await self.storage.get_run(pending.run_id)
         self.assertGreater(renewed.lease_expires_at, claimed.lease_expires_at)
         self.assertFalse(
-            await self.storage.renew_run_lease(pending.run_id, "worker-b", 120)
+            await self.storage.renew_run_lease(
+                pending.run_id, "worker-b", claimed.lease_token, 120
+            )
         )
         self.assertIsNone(await self.storage.claim_pending_run("worker-b", 30))
-        await self.storage.release_run_lease(pending.run_id, "worker-a")
+        await self.storage.release_run_lease(
+            pending.run_id, "worker-a", claimed.lease_token
+        )
         released = await self.storage.get_run(pending.run_id)
         self.assertIsNone(released.lease_owner)
+        self.assertIsNone(released.lease_token)
 
         self.assertTrue(await self.storage.request_run_cancel(run.run_id))
         cancelled_run = await self.storage.get_run(run.run_id)
@@ -532,12 +541,103 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_lease_fencing_and_run_context(self) -> None:
+        session = await self.storage.create_session(Session(title="pg-fencing"))
+        for run_id in ("run-1", "run-2"):
+            await self.storage.create_run(
+                RunState(
+                    run_id=run_id,
+                    session_id=session.session_id,
+                    status=RunStatus.COMPLETED,
+                )
+            )
+        await self.storage.append_message(
+            session.session_id,
+            Message(role=Role.USER, content="first"),
+            run_id="run-1",
+        )
+        await self.storage.append_message(
+            session.session_id,
+            Message(role=Role.ASSISTANT, content="a1"),
+            run_id="run-1",
+        )
+        await self.storage.append_message(
+            session.session_id,
+            Message(role=Role.USER, content="second"),
+            run_id="run-2",
+        )
+        await self.storage.append_message(
+            session.session_id,
+            Message(role=Role.ASSISTANT, content="a2"),
+            run_id="run-2",
+        )
+
+        input_message = await self.storage.get_run_input_message(
+            session.session_id, "run-2"
+        )
+        self.assertEqual(input_message.content, "second")
+        context = await self.storage.list_run_context_messages(
+            session.session_id, "run-1"
+        )
+        self.assertEqual([m.content for m in context], ["first", "a1"])
+        tagged = await self.storage.list_messages(session.session_id)
+        self.assertEqual(tagged[0].run_id, "run-1")
+        page, _ = await self.storage.list_messages_page(session.session_id, 10)
+        self.assertEqual(page[0].run_id, "run-1")
+
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.PENDING)
+        )
+        stale = await self.storage.claim_pending_run("worker-a", 30)
+        self.assertIsNotNone(stale)
+        self.assertIsNotNone(stale.lease_token)
+
+        # Simulate a lease that expired and was reclaimed by another worker.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE harness_runs SET lease_expires_at = NOW() - INTERVAL '1 second' "
+                "WHERE run_id = $1",
+                run.run_id,
+            )
+        fresh = await self.storage.claim_pending_run("worker-b", 30)
+        self.assertIsNotNone(fresh)
+        self.assertNotEqual(stale.lease_token, fresh.lease_token)
+
+        stale.current_step = 99
+        with self.assertRaises(ConcurrencyConflictError):
+            await self.storage.update_run(stale)
+
+        fresh.current_step = 2
+        await self.storage.update_run(fresh)
+        await self.storage.release_run_lease(run.run_id, "worker-a", stale.lease_token)
+        loaded = await self.storage.get_run(run.run_id)
+        self.assertEqual(loaded.lease_owner, "worker-b")
+        self.assertEqual(loaded.lease_token, fresh.lease_token)
+        self.assertEqual(loaded.current_step, 2)
+
+        await self.storage.release_run_lease(run.run_id, "worker-b", fresh.lease_token)
+        released = await self.storage.get_run(run.run_id)
+        self.assertIsNone(released.lease_owner)
+        self.assertIsNone(released.lease_token)
+
     async def test_app_role_with_tenant_context(self) -> None:
         role = f"harness_app_{uuid.uuid4().hex[:8]}"
         password = "test-password"
         await setup_rls_role(self.dsn, role, password, schema=self.schema)
+        parts = urlsplit(self.dsn)
+        host = parts.hostname or "localhost"
+        port = f":{parts.port}" if parts.port else ""
+        app_dsn = urlunsplit(
+            (
+                parts.scheme or "postgresql",
+                f"{role}:{quote(password, safe='')}@{host}{port}",
+                parts.path,
+                "",
+                "",
+            )
+        )
         app_pool = await asyncpg.create_pool(
-            f"postgresql://{role}:{password}@localhost:5433/postgres",
+            app_dsn,
             min_size=1,
             max_size=2,
             server_settings={"search_path": f'"{self.schema}"'},

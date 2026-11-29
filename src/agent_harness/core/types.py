@@ -148,6 +148,7 @@ class Message:
     metadata: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
     seq_no: int | None = None
+    run_id: str | None = None
 
     def to_openai_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -174,6 +175,7 @@ class Message:
             "metadata": self.metadata,
             "created_at": self.created_at.isoformat(),
             "seq_no": self.seq_no,
+            "run_id": self.run_id,
         }
 
     @classmethod
@@ -195,6 +197,7 @@ class Message:
             metadata=dict(data.get("metadata") or {}),
             created_at=created_dt,
             seq_no=data.get("seq_no"),
+            run_id=data.get("run_id"),
         )
 
 
@@ -413,6 +416,7 @@ class RunState:
     cancelled_at: datetime | None = None
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
+    lease_token: str | None = None
     attempts: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)

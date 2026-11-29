@@ -1456,20 +1456,33 @@ class PostgresStorage(StorageBackend):
         self, now: datetime, escalation_seconds: int = 0
     ) -> int:
         async with self._admin_acquire() as conn:
-            expired = await conn.fetchval(
+            rows = await conn.fetch(
                 """
-                WITH updated AS (
-                    UPDATE harness_approvals
-                    SET status = 'expired', decided_at = $1
-                    WHERE status = 'pending'
-                      AND expires_at IS NOT NULL
-                      AND expires_at <= $1
-                    RETURNING 1
-                )
-                SELECT COUNT(*) FROM updated
+                UPDATE harness_approvals
+                SET status = 'expired', decided_at = $1
+                WHERE status = 'pending'
+                  AND expires_at IS NOT NULL
+                  AND expires_at <= $1
+                RETURNING run_id
                 """,
                 now,
             )
+            if rows:
+                run_ids = [row["run_id"] for row in rows]
+                await conn.execute(
+                    """
+                    UPDATE harness_runs
+                    SET status = 'failed',
+                        error_code = 'APPROVAL_EXPIRED',
+                        error_message = 'Approval expired before a reviewer decision',
+                        completed_at = $2,
+                        updated_at = $2
+                    WHERE run_id = ANY($1::text[])
+                      AND status = 'waiting_approval'
+                    """,
+                    run_ids,
+                    now,
+                )
             if escalation_seconds > 0:
                 await conn.execute(
                     """
@@ -1482,58 +1495,84 @@ class PostgresStorage(StorageBackend):
                     now,
                     escalation_seconds,
                 )
-        return int(expired)
+        return len(rows)
 
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
     ) -> ApprovalRequest:
-        new_status = ApprovalStatus.APPROVED.value if decision.approved else ApprovalStatus.REJECTED.value
+        new_status = (
+            ApprovalStatus.APPROVED.value
+            if decision.approved
+            else ApprovalStatus.REJECTED.value
+        )
         now = utc_now()
+        expired = False
+        row = None
+        # A single connection/transaction: the old implementation called
+        # get_approval() while already holding a pool connection, which can
+        # self-deadlock a saturated pool (or a max_size=1 pool).
         async with self._acquire() as conn:
-            existing = await self.get_approval(approval_id)
-            if existing is None:
-                raise NotFoundError(f"Approval '{approval_id}' not found")
-            if (
-                existing.status == ApprovalStatus.PENDING
-                and existing.expires_at is not None
-                and existing.expires_at <= now
-            ):
-                await conn.execute(
+            async with conn.transaction():
+                existing_row = await conn.fetchrow(
                     """
-                    UPDATE harness_approvals
-                    SET status = 'expired', decided_at = $2
-                    WHERE approval_id = $1 AND status = 'pending'
+                    SELECT approval_id, run_id, session_id, step, tool_call_id,
+                           tool_name, arguments_json, risk_level, reason, status,
+                           reviewer, review_comment, created_at, decided_at,
+                           requester_id, expires_at, escalated_at
+                    FROM harness_approvals
+                    WHERE approval_id = $1
+                    FOR UPDATE
                     """,
                     approval_id,
-                    now,
                 )
+                if existing_row is None:
+                    raise NotFoundError(f"Approval '{approval_id}' not found")
+                existing = self._row_to_approval(existing_row)
+                if existing.status != ApprovalStatus.PENDING:
+                    raise ConcurrencyConflictError(
+                        f"Approval '{approval_id}' already decided with status "
+                        f"'{existing.status.value}'"
+                    )
+                if existing.expires_at is not None and existing.expires_at <= now:
+                    await conn.execute(
+                        """
+                        UPDATE harness_approvals
+                        SET status = 'expired', decided_at = $2
+                        WHERE approval_id = $1 AND status = 'pending'
+                        """,
+                        approval_id,
+                        now,
+                    )
+                    # Commit the expiry state first; raising inside the
+                    # transaction would roll the status update back.
+                    expired = True
+                else:
+                    row = await conn.fetchrow(
+                        """
+                        UPDATE harness_approvals
+                        SET status = $2,
+                            reviewer = $3,
+                            review_comment = $4,
+                            decided_at = $5
+                        WHERE approval_id = $1 AND status = 'pending'
+                        RETURNING approval_id, run_id, session_id, step, tool_call_id,
+                                  tool_name, arguments_json, risk_level, reason, status,
+                                  reviewer, review_comment, created_at, decided_at,
+                                  requester_id, expires_at, escalated_at
+                        """,
+                        approval_id,
+                        new_status,
+                        decision.reviewer,
+                        decision.comment,
+                        now,
+                    )
+            if expired:
                 raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
-            row = await conn.fetchrow(
-                """
-                UPDATE harness_approvals
-                SET status = $2,
-                    reviewer = $3,
-                    review_comment = $4,
-                    decided_at = $5
-                WHERE approval_id = $1 AND status = 'pending'
-                RETURNING approval_id, run_id, session_id, step, tool_call_id, tool_name,
-                          arguments_json, risk_level, reason, status, reviewer, review_comment,
-                          created_at, decided_at, requester_id, expires_at, escalated_at
-                """,
-                approval_id,
-                new_status,
-                decision.reviewer,
-                decision.comment,
-                now,
-            )
-        if row is None:
-            existing = await self.get_approval(approval_id)
-            if existing is None:
-                raise NotFoundError(f"Approval '{approval_id}' not found")
-            raise ConcurrencyConflictError(
-                f"Approval '{approval_id}' already decided with status '{existing.status.value}'"
-            )
-        return self._row_to_approval(row)
+            if row is None:  # defensive: row lock + WHERE status should prevent it
+                raise ConcurrencyConflictError(
+                    f"Approval '{approval_id}' is no longer pending"
+                )
+            return self._row_to_approval(row)
 
     # --- Traces ---
     async def save_trace_span(self, span: TraceSpan) -> None:

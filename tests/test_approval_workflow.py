@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -200,6 +201,9 @@ class TestApprovalWorkflowHTTP(unittest.TestCase):
             params={"run_id": run_id},
         ).json()["approvals"]
         self.assertEqual(listed[0]["status"], "expired")
+        expired_run = asyncio.run(self.storage.get_run(run_id))
+        self.assertEqual(expired_run.status.value, "failed")
+        self.assertEqual(expired_run.error_code, "APPROVAL_EXPIRED")
 
         decided = self.client.post(
             f"/v1/approvals/{approval_id}/decide",

@@ -761,6 +761,68 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotEqual(winner.run_id, next_run.run_id)
 
+    async def test_expired_approval_fails_waiting_run(self) -> None:
+        session = await self.storage.create_session(Session(title="expiry"))
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.WAITING_APPROVAL)
+        )
+        now = utc_now()
+        await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=run.run_id,
+                session_id=session.session_id,
+                step=1,
+                tool_call_id="expired-call",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+                expires_at=now - timedelta(seconds=1),
+            )
+        )
+        expired = await self.storage.expire_pending_approvals(now, 0)
+        self.assertEqual(expired, 1)
+        loaded = await self.storage.get_run(run.run_id)
+        self.assertEqual(loaded.status, RunStatus.FAILED)
+        self.assertEqual(loaded.error_code, "APPROVAL_EXPIRED")
+        self.assertIsNotNone(loaded.completed_at)
+
+    async def test_decide_approval_works_with_single_connection_pool(self) -> None:
+        session = await self.storage.create_session(Session(title="single-pool"))
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.WAITING_APPROVAL)
+        )
+        approval = await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=run.run_id,
+                session_id=session.session_id,
+                step=1,
+                tool_call_id="single-call",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+            )
+        )
+        single_pool = await asyncpg.create_pool(
+            self.dsn,
+            min_size=1,
+            max_size=1,
+            server_settings={"search_path": f'"{self.schema}"'},
+        )
+        single_storage = PostgresStorage(self.dsn, pool=single_pool)
+        try:
+            decided = await asyncio.wait_for(
+                single_storage.decide_approval(
+                    approval.approval_id,
+                    ApprovalDecision(approved=True, reviewer="bob"),
+                ),
+                timeout=2.0,
+            )
+            self.assertEqual(decided.status.value, "approved")
+        finally:
+            await single_pool.close()
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "

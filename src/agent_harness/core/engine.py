@@ -378,32 +378,41 @@ class AgentRuntime:
                 f"Run '{run_id}' has been cancelled",
                 code="RUN_CANCELLED",
             )
+        target_approval_id = approval_id or run_state.pending_approval_id
+        approval = None
+        if target_approval_id:
+            approval = await self.storage.get_approval(
+                target_approval_id, tenant_id=session.tenant_id
+            )
+            if approval is None:
+                raise NotFoundError(f"Approval '{target_approval_id}' not found")
+            if approval.run_id != run_id or approval.session_id != run_state.session_id:
+                # An approval id from another run/session must never decide this run.
+                raise NotFoundError(
+                    f"Approval '{target_approval_id}' not found for run '{run_id}'"
+                )
+            # Expiry must be reported even if maintenance already moved the run
+            # out of WAITING_APPROVAL (otherwise resume would return a confusing
+            # INVALID_RUN_STATE instead of APPROVAL_EXPIRED).
+            if approval.status == ApprovalStatus.EXPIRED:
+                raise ApprovalExpiredError(
+                    f"Approval '{target_approval_id}' has expired"
+                )
+            if approval.status == ApprovalStatus.CANCELLED:
+                raise HarnessError(
+                    f"Approval '{target_approval_id}' has been cancelled",
+                    code="APPROVAL_CANCELLED",
+                )
+
         if run_state.status != RunStatus.WAITING_APPROVAL:
             raise HarnessError(
                 f"Run '{run_id}' is in status '{run_state.status.value}' and cannot be resumed",
                 code="INVALID_RUN_STATE",
             )
-
-        target_approval_id = approval_id or run_state.pending_approval_id
-        if not target_approval_id:
-            raise HarnessError(f"Run '{run_id}' has no pending approval_id", code="INVALID_RUN_STATE")
-
-        approval = await self.storage.get_approval(
-            target_approval_id, tenant_id=session.tenant_id
-        )
         if approval is None:
-            raise NotFoundError(f"Approval '{target_approval_id}' not found")
-        if approval.run_id != run_id or approval.session_id != run_state.session_id:
-            # An approval id from another run/session must never decide this run.
-            raise NotFoundError(f"Approval '{target_approval_id}' not found for run '{run_id}'")
-        if approval.status == ApprovalStatus.EXPIRED:
-            raise ApprovalExpiredError(
-                f"Approval '{target_approval_id}' has expired"
-            )
-        if approval.status == ApprovalStatus.CANCELLED:
             raise HarnessError(
-                f"Approval '{target_approval_id}' has been cancelled",
-                code="APPROVAL_CANCELLED",
+                f"Run '{run_id}' has no pending approval_id",
+                code="INVALID_RUN_STATE",
             )
 
         if approval.status == ApprovalStatus.PENDING:

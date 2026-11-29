@@ -787,6 +787,7 @@ class InMemoryStorage(StorageBackend):
     ) -> int:
         async with self._lock:
             expired = 0
+            expired_run_ids: set[str] = set()
             for item in self._approvals.values():
                 if item.status != ApprovalStatus.PENDING:
                     continue
@@ -794,6 +795,7 @@ class InMemoryStorage(StorageBackend):
                     item.status = ApprovalStatus.EXPIRED
                     item.decided_at = now
                     expired += 1
+                    expired_run_ids.add(item.run_id)
                     continue
                 if (
                     escalation_seconds > 0
@@ -801,6 +803,16 @@ class InMemoryStorage(StorageBackend):
                     and item.created_at + timedelta(seconds=escalation_seconds) <= now
                 ):
                     item.escalated_at = now
+            for run in self._runs.values():
+                if (
+                    run.run_id in expired_run_ids
+                    and run.status == RunStatus.WAITING_APPROVAL
+                ):
+                    run.status = RunStatus.FAILED
+                    run.error_code = "APPROVAL_EXPIRED"
+                    run.error_message = "Approval expired before a reviewer decision"
+                    run.completed_at = now
+                    run.updated_at = now
             return expired
 
     async def decide_approval(

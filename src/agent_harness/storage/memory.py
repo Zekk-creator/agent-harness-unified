@@ -12,6 +12,7 @@ from agent_harness.core.errors import (
     ConcurrencyConflictError,
     ConflictError,
     NotFoundError,
+    TenantQuotaExceededError,
 )
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -463,8 +464,36 @@ class InMemoryStorage(StorageBackend):
         vault: dict[str, Any] | None,
         *,
         single_active: bool = False,
+        tenant_concurrency_limit: int = 0,
     ) -> RunState:
+        # The tenant check and the run/message/vault writes share one lock so
+        # the business semantics match the PostgreSQL transaction boundary.
         async with self._lock:
+            session = self._sessions.get(run.session_id)
+            if session is None:
+                raise NotFoundError(f"Session '{run.session_id}' not found")
+            if tenant_concurrency_limit > 0:
+                active_statuses = {
+                    RunStatus.PENDING,
+                    RunStatus.RUNNING,
+                    RunStatus.WAITING_APPROVAL,
+                }
+                active = 0
+                for item in self._runs.values():
+                    if item.status not in active_statuses:
+                        continue
+                    owner = self._sessions.get(item.session_id)
+                    if owner is not None and owner.tenant_id == session.tenant_id:
+                        active += 1
+                if active >= tenant_concurrency_limit:
+                    raise TenantQuotaExceededError(
+                        "tenant concurrent run quota exceeded",
+                        code="TENANT_CONCURRENCY_EXCEEDED",
+                        details={
+                            "limit": tenant_concurrency_limit,
+                            "active": active,
+                        },
+                    )
             if single_active and any(
                 item.session_id == run.session_id
                 and item.status
@@ -479,9 +508,6 @@ class InMemoryStorage(StorageBackend):
                     f"Session '{run.session_id}' already has an active run",
                     code="SESSION_BUSY",
                 )
-            session = self._sessions.get(run.session_id)
-            if session is None:
-                raise NotFoundError(f"Session '{run.session_id}' not found")
             self._runs[run.run_id] = copy.deepcopy(run)
             stored = copy.deepcopy(message)
             stored.run_id = run.run_id

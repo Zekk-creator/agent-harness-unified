@@ -399,6 +399,13 @@ harness show-quota --tenant acme
 - `TENANT_TOKEN_QUOTA_EXCEEDED`：当日已用 token 超过上限，下一次创建 run 时拦截；
 - 每日用量在 run 进入终态时记账。
 
+并发上限的权威判断在存储层：`create_run_with_input` 在同一事务里按租户串行化计数
+（PostgreSQL 使用租户级 advisory lock），超限则整笔回滚，不留下 Run、输入消息或
+Vault 写入。应用层的 `count_active_runs` 只用于尽早失败，不承担正确性。`/v1/runs`、
+`/v1/runs/async` 和 `/v1/runs/stream` 走同一条准入边界：流式入口在发送响应头之前
+完成创建，配额和会话串行（`409 SESSION_BUSY`）都以普通 HTTP 错误返回，不会出现
+200 之后断流。被拒请求只清理自己持有的幂等预留，额度释放后可以用原 key 重试。
+
 ## 指标与可观测
 
 ```bash
@@ -820,7 +827,8 @@ uv run ruff check src tests
   后台 worker 已独立，但一次 run 仍由单个 worker 进程执行。
 - 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回
   `409 SESSION_BUSY`；这是为了避免并发 run 覆盖会话级 PII vault 与摘要。
-- 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
+- 并发配额在创建 run 的同一事务内判定，同一租户的并发提交最多一条越过上限；应用层
+  预检查只减少无谓工作，不承担正确性。
 - 异步 run 持久化生命周期/tool 事件（`harness_run_events`），可通过
   `GET /v1/runs/{id}/events` 或 `/events/stream` replay；**token.delta 不落库**，不是逐 token
   流，客户端仍可轮询 run 状态。worker 丢失租约会取消本地执行协程，但已经发出的 provider/tool

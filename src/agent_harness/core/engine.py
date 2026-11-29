@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import time
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, NamedTuple
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
@@ -79,6 +79,14 @@ from agent_harness.tools.builtins import create_artifact_tool
 from agent_harness.tools.registry import ToolExecutor, ToolRegistry
 
 logger = logging.getLogger("agent_harness.engine")
+
+
+class StartedRun(NamedTuple):
+    """A run created by the admission boundary, ready to be executed in-request."""
+
+    run_state: RunState
+    session: Session
+    vault: PIIVault
 
 
 class AgentRuntime:
@@ -194,6 +202,7 @@ class AgentRuntime:
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
         requester_subject: str | None = None,
+        tenant_concurrency_limit: int = 0,
     ) -> RunState:
         """Execute a run and directly return the persisted RunState."""
         run_id_holder: list[str] = []
@@ -206,6 +215,7 @@ class AgentRuntime:
             run_id=run_id,
             roles=roles,
             requester_subject=requester_subject,
+            tenant_concurrency_limit=tenant_concurrency_limit,
         ):
             if not run_id_holder:
                 run_id_holder.append(event.run_id)
@@ -242,6 +252,7 @@ class AgentRuntime:
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
         requester_subject: str | None = None,
+        tenant_concurrency_limit: int = 0,
     ) -> RunState:
         """把 run 放入 PENDING 队列，由后台 worker 执行。"""
         self.validate_input(user_input)
@@ -271,6 +282,7 @@ class AgentRuntime:
             Message(role=Role.USER, content=safe_user_input),
             encrypted_vault,
             single_active=self.settings.session_single_run,
+            tenant_concurrency_limit=tenant_concurrency_limit,
         )
 
     async def stream_existing_run(
@@ -328,7 +340,7 @@ class AgentRuntime:
         ):
             yield event
 
-    async def stream_run(
+    async def start_run(
         self,
         *,
         session_id: str,
@@ -339,8 +351,13 @@ class AgentRuntime:
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
         requester_subject: str | None = None,
-    ) -> AsyncIterator[StreamEvent]:
-        """Start a new run on an existing session and stream lifecycle/token events."""
+        tenant_concurrency_limit: int = 0,
+    ) -> StartedRun:
+        """校验输入并在一个原子写入中创建 RUNNING run（准入边界）。
+
+        调用方若先要返回 HTTP 响应再执行（例如 SSE），必须在这里完成创建：
+        配额拒绝要能在发送响应头之前变成 HTTP 错误，而不是断流。
+        """
         self.validate_input(user_input)
         session = await self.storage.get_session(session_id)
         if session is None:
@@ -369,26 +386,35 @@ class AgentRuntime:
             Message(role=Role.USER, content=safe_user_input),
             encrypted_vault,
             single_active=self.settings.session_single_run,
+            tenant_concurrency_limit=tenant_concurrency_limit,
         )
+        return StartedRun(run_state=run_state, session=session, vault=vault)
 
+    async def stream_started_run(
+        self, started: StartedRun
+    ) -> AsyncIterator[StreamEvent]:
+        """执行一个已由 start_run 创建的 run 并流出事件。"""
+        run_state = started.run_state
+        session = started.session
+        effective_temperature = (
+            run_state.temperature
+            if run_state.temperature is not None
+            else self._resolve_temperature(session, None)
+        )
         try:
             yield StreamEvent(
                 event="run.started",
                 run_id=run_state.run_id,
                 step=0,
-                data={"session_id": session_id, "model": run_state.model},
+                data={"session_id": session.session_id, "model": run_state.model},
             )
 
             async for event in self._execute_loop(
                 run_state=run_state,
                 session=session,
-                vault=vault,
+                vault=started.vault,
                 system_prompt=session.system_prompt,
-                temperature=(
-                    run_state.temperature
-                    if run_state.temperature is not None
-                    else self._resolve_temperature(session, None)
-                ),
+                temperature=effective_temperature,
                 approved_tool_call_ids=set(),
             ):
                 yield event
@@ -397,6 +423,37 @@ class AgentRuntime:
             # sync/SSE run has no worker lease, so it would otherwise stay
             # RUNNING forever and keep consuming tenant quota.
             await self._abort_orphaned_run(run_state.run_id, "CLIENT_DISCONNECTED")
+
+    async def stream_run(
+        self,
+        *,
+        session_id: str,
+        user_input: str,
+        model: str | None = None,
+        temperature: float | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
+        requester_subject: str | None = None,
+        tenant_concurrency_limit: int = 0,
+    ) -> AsyncIterator[StreamEvent]:
+        """Start a new run on an existing session and stream lifecycle/token events."""
+        started = await self.start_run(
+            session_id=session_id,
+            user_input=user_input,
+            model=model,
+            temperature=temperature,
+            metadata=metadata,
+            run_id=run_id,
+            roles=roles,
+            requester_subject=requester_subject,
+            tenant_concurrency_limit=tenant_concurrency_limit,
+        )
+        # Closing the returned generator must close the executor too, otherwise
+        # an early disconnect leaves the run RUNNING until stale-run cleanup.
+        async with aclosing(self.stream_started_run(started)) as events:
+            async for event in events:
+                yield event
 
     async def resume_run(
         self,

@@ -81,7 +81,14 @@ class StorageBackend(ABC):
     @abstractmethod
     async def create_run(
         self, run: RunState, *, single_active: bool = False
-    ) -> RunState: ...
+    ) -> RunState:
+        """Create a run without an input message.
+
+        This is a low-level primitive (maintenance and tests); the HTTP
+        admission path creates runs through ``create_run_with_input`` so the
+        tenant concurrency check and the input write share one transaction.
+        """
+        ...
 
     @abstractmethod
     async def create_run_with_input(
@@ -91,7 +98,19 @@ class StorageBackend(ABC):
         vault: dict[str, Any] | None,
         *,
         single_active: bool = False,
-    ) -> RunState: ...
+        tenant_concurrency_limit: int = 0,
+    ) -> RunState:
+        """Create run + first user message (+ vault) atomically.
+
+        When ``tenant_concurrency_limit`` is positive the tenant's active-run
+        count is checked inside the same transaction and the write is rejected
+        with ``TENANT_CONCURRENCY_EXCEEDED`` at the limit. Implementations must
+        serialize that check per tenant (for example with a tenant-scoped
+        transaction lock): a check performed outside the write transaction lets
+        two concurrent submissions on different sessions both observe a free
+        slot. Zero or negative disables the check.
+        """
+        ...
 
     @abstractmethod
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...

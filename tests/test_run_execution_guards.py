@@ -77,6 +77,54 @@ class TestToolIdScoping(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual([m.tool_call_id for m in tool_messages], ["call_0", "call_0"])
 
+    async def test_same_tool_id_in_later_step_executes_again(self) -> None:
+        calls: list[str] = []
+
+        @tool(name="do_work", risk_level=RiskLevel.LOW)
+        def do_work(x: str) -> str:
+            calls.append(x)
+            return f"executed:{x}"
+
+        registry = ToolRegistry()
+        registry.register(do_work)
+        storage = InMemoryStorage()
+        session = await storage.create_session(
+            Session(title="ids-step", allowed_tools=["do_work"])
+        )
+        provider = MockProvider(
+            responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="call_0", name="do_work", arguments={"x": "one"})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(id="call_0", name="do_work", arguments={"x": "two"})
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(content="done", finish_reason="stop"),
+            ]
+        )
+        runtime = AgentRuntime(
+            provider=provider, storage=storage, tool_registry=registry
+        )
+        run = await runtime.run_and_return(
+            session_id=session.session_id, user_input="go"
+        )
+        self.assertEqual(run.status, RunStatus.COMPLETED, run.error_message)
+        self.assertEqual(calls, ["one", "two"])
+        tool_messages = [
+            message
+            for message in await storage.list_messages(session.session_id)
+            if message.role.value == "tool"
+        ]
+        self.assertEqual(len(tool_messages), 2)
+        self.assertIn("executed:one", tool_messages[0].content)
+        self.assertIn("executed:two", tool_messages[1].content)
+
     async def test_duplicate_ids_in_one_response_fail_the_run(self) -> None:
         calls: list[str] = []
 
@@ -111,6 +159,64 @@ class TestToolIdScoping(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.status, RunStatus.FAILED)
         self.assertEqual(run.error_code, "DUPLICATE_TOOL_CALL_ID")
         self.assertEqual(calls, [])
+
+
+class TestApprovalBinding(unittest.IsolatedAsyncioTestCase):
+    async def test_same_tool_id_with_different_args_needs_new_approval(self) -> None:
+        executed: list[str] = []
+
+        @tool(name="danger_args", risk_level=RiskLevel.HIGH, requires_approval=True)
+        def danger_args(target: str) -> str:
+            executed.append(target)
+            return f"done:{target}"
+
+        registry = ToolRegistry()
+        registry.register(danger_args)
+        storage = InMemoryStorage()
+        session = await storage.create_session(
+            Session(title="approval-binding", allowed_tools=["danger_args"])
+        )
+        provider = MockProvider(
+            responses=[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="same", name="danger_args", arguments={"target": "a"}
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="same", name="danger_args", arguments={"target": "b"}
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+        runtime = AgentRuntime(
+            provider=provider, storage=storage, tool_registry=registry
+        )
+        first = await runtime.run_and_return(
+            session_id=session.session_id, user_input="go"
+        )
+        self.assertEqual(first.status, RunStatus.WAITING_APPROVAL)
+        approval = (await storage.list_approvals(run_id=first.run_id))[0]
+        await storage.decide_approval(
+            approval.approval_id,
+            ApprovalDecision(approved=True, reviewer="bob"),
+        )
+        second = await runtime.resume_run(run_id=first.run_id)
+        self.assertEqual(second.status, RunStatus.WAITING_APPROVAL)
+        self.assertEqual(executed, ["a"])
+        pending = await storage.list_approvals(run_id=first.run_id)
+        self.assertEqual(len(pending), 2)
+        self.assertIn(
+            "b",
+            {item.arguments.get("target") for item in pending if item.status.value == "pending"},
+        )
 
 
 class TestResumeExecutionLock(unittest.IsolatedAsyncioTestCase):

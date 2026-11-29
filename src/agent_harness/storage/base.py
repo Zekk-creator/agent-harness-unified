@@ -97,6 +97,12 @@ class StorageBackend(ABC):
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...
 
     @abstractmethod
+    async def touch_run(self, run_id: str) -> bool: ...
+
+    @abstractmethod
+    async def renew_execution_lock(self, run_id: str, token: str) -> bool: ...
+
+    @abstractmethod
     async def get_run(
         self, run_id: str, *, tenant_id: str | None = None
     ) -> RunState | None: ...
@@ -141,7 +147,11 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def expire_pending_approvals(
-        self, now: datetime, escalation_seconds: int = 0
+        self,
+        now: datetime,
+        escalation_seconds: int = 0,
+        *,
+        tenant_id: str | None = None,
     ) -> int: ...
 
     @abstractmethod

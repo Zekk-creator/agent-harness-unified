@@ -834,6 +834,8 @@ class PostgresStorage(StorageBackend):
             run_meta["_temperature"] = run.temperature
         if run.tool_roles is not None:
             run_meta["_tool_roles"] = list(run.tool_roles)
+        if run.requester_subject:
+            run_meta["_requester_subject"] = run.requester_subject
         if run.execution_token:
             run_meta["_execution_token"] = run.execution_token
             if run.execution_started_at is not None:
@@ -1023,6 +1025,7 @@ class PostgresStorage(StorageBackend):
                 WHERE run_id = $1
                   AND ($14::int IS NULL OR version = $14)
                   AND ($15::text IS NULL OR lease_token = $15)
+                  AND (status NOT IN ('completed', 'failed', 'cancelled') OR status = $2)
                 RETURNING version
                 """,
                 run.run_id,
@@ -1054,6 +1057,42 @@ class PostgresStorage(StorageBackend):
             run.version = int(row["version"])
         run.updated_at = now
         return run
+
+    async def renew_execution_lock(self, run_id: str, token: str) -> bool:
+        async with self._acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_runs
+                SET metadata = jsonb_set(
+                        metadata,
+                        '{_execution_started_at}',
+                        to_jsonb($3::text),
+                        true
+                    ),
+                    updated_at = NOW()
+                WHERE run_id = $1
+                  AND metadata->>'_execution_token' = $2
+                  AND status IN ('waiting_approval', 'running')
+                RETURNING run_id
+                """,
+                run_id,
+                token,
+                utc_now().isoformat(),
+            )
+        return row is not None
+
+    async def touch_run(self, run_id: str) -> bool:
+        async with self._acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_runs
+                SET updated_at = NOW()
+                WHERE run_id = $1 AND status = 'running'
+                RETURNING run_id
+                """,
+                run_id,
+            )
+        return row is not None
 
     async def get_run(
         self, run_id: str, *, tenant_id: str | None = None
@@ -1646,9 +1685,10 @@ class PostgresStorage(StorageBackend):
                 INSERT INTO harness_approvals (
                     approval_id, run_id, session_id, step, tool_call_id, tool_name,
                     arguments_json, risk_level, reason, status, reviewer, review_comment,
-                    created_at, decided_at, requester_id, expires_at, escalated_at
+                    created_at, decided_at, requester_id, expires_at, escalated_at,
+                    requester_subject
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
                 """,
                 approval.approval_id,
                 approval.run_id,
@@ -1667,6 +1707,7 @@ class PostgresStorage(StorageBackend):
                 approval.requester_id,
                 approval.expires_at,
                 approval.escalated_at,
+                approval.requester_subject,
             )
         return approval
 
@@ -1679,7 +1720,7 @@ class PostgresStorage(StorageBackend):
                 SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
                        a.tool_name, a.arguments_json, a.risk_level, a.reason, a.status,
                        a.reviewer, a.review_comment, a.created_at, a.decided_at,
-                       a.requester_id, a.expires_at, a.escalated_at
+                       a.requester_id, a.requester_subject, a.expires_at, a.escalated_at
                 FROM harness_approvals a
                 JOIN harness_sessions s ON s.session_id = a.session_id
                 WHERE a.approval_id = $1
@@ -1691,7 +1732,11 @@ class PostgresStorage(StorageBackend):
         return self._row_to_approval(row) if row else None
 
     async def list_approvals(
-        self, *, run_id: str | None = None, tenant_id: str | None = None
+        self,
+        *,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 1000,
     ) -> list[ApprovalRequest]:
         params: list[Any] = [tenant_id]
         conditions = ["($1::text IS NULL OR s.tenant_id = $1)"]
@@ -1705,60 +1750,177 @@ class PostgresStorage(StorageBackend):
                 SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
                        a.tool_name, a.arguments_json, a.risk_level, a.reason, a.status,
                        a.reviewer, a.review_comment, a.created_at, a.decided_at,
-                       a.requester_id, a.expires_at, a.escalated_at
+                       a.requester_id, a.requester_subject, a.expires_at, a.escalated_at
                 FROM harness_approvals a
                 JOIN harness_sessions s ON s.session_id = a.session_id
                 WHERE {where_clause}
                 ORDER BY a.created_at ASC
-                """,
+                LIMIT $%d
+                """ % (len(params) + 1),
                 *params,
+                max(1, min(limit, 5000)),
             )
         return [self._row_to_approval(r) for r in rows]
 
-    async def expire_pending_approvals(
-        self, now: datetime, escalation_seconds: int = 0
-    ) -> int:
-        async with self._admin_acquire() as conn:
-            rows = await conn.fetch(
+    async def _close_expired_approval_run(
+        self,
+        conn: Any,
+        run_id: str,
+        now: datetime,
+        fallback_calls: list[Any],
+    ) -> bool:
+        run = await conn.fetchrow(
+            """
+            SELECT run_id, session_id, current_step, metadata
+            FROM harness_runs
+            WHERE run_id = $1 AND status = 'waiting_approval'
+            FOR UPDATE
+            """,
+            run_id,
+        )
+        if run is None:
+            return False
+        metadata = _decode_jsonb(run["metadata"], {})
+        pending = metadata.get("_pending_tool_calls") or []
+        calls = pending or fallback_calls
+        step = int(run["current_step"] or 0)
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            run["session_id"],
+        )
+        existing_rows = await conn.fetch(
+            """
+            SELECT tool_call_id
+            FROM harness_messages
+            WHERE run_id = $1
+              AND role = 'tool'
+              AND metadata->>'step' = $2
+            """,
+            run_id,
+            str(step),
+        )
+        completed = {row["tool_call_id"] for row in existing_rows}
+        inserted = False
+        for call in calls:
+            if isinstance(call, dict):
+                tool_call_id = str(call.get("id") or "")
+                tool_name = str(call.get("name") or "tool")
+            elif hasattr(call, "tool_call_id"):
+                tool_call_id = str(call.tool_call_id or "")
+                tool_name = str(call.tool_name or "tool")
+            else:
+                tool_call_id = str(call["tool_call_id"] or "")
+                tool_name = str(call["tool_name"] or "tool")
+            if not tool_call_id or tool_call_id in completed:
+                continue
+            next_seq = await conn.fetchval(
+                "SELECT COALESCE(MAX(seq_no), 0) + 1 "
+                "FROM harness_messages WHERE session_id = $1",
+                run["session_id"],
+            )
+            await conn.execute(
                 """
-                UPDATE harness_approvals
-                SET status = 'expired', decided_at = $1
-                WHERE status = 'pending'
-                  AND expires_at IS NOT NULL
-                  AND expires_at <= $1
-                RETURNING run_id
+                INSERT INTO harness_messages (
+                    message_id, session_id, run_id, seq_no, role,
+                    content, name, tool_call_id, tool_calls_json,
+                    pinned, metadata, created_at
+                )
+                VALUES ($1, $2, $3, $4, 'tool', $5, $6, $7,
+                        '[]'::jsonb, FALSE, $8::jsonb, $9)
                 """,
+                new_id("msg"),
+                run["session_id"],
+                run_id,
+                int(next_seq),
+                f"[审批过期] 工具调用 '{tool_name}' 未执行；如需继续请重新发起。",
+                tool_name,
+                tool_call_id,
+                json.dumps(
+                    {"approval_expired": True, "step": step},
+                    ensure_ascii=False,
+                ),
                 now,
             )
-            if rows:
-                run_ids = [row["run_id"] for row in rows]
-                await conn.execute(
-                    """
-                    UPDATE harness_runs
-                    SET status = 'failed',
-                        error_code = 'APPROVAL_EXPIRED',
-                        error_message = 'Approval expired before a reviewer decision',
-                        completed_at = $2,
-                        updated_at = $2,
-                        version = version + 1
-                    WHERE run_id = ANY($1::text[])
-                      AND status = 'waiting_approval'
-                    """,
-                    run_ids,
-                    now,
-                )
-            if escalation_seconds > 0:
-                await conn.execute(
+            completed.add(tool_call_id)
+            inserted = True
+        if inserted:
+            await conn.execute(
+                "UPDATE harness_sessions SET updated_at = $2 WHERE session_id = $1",
+                run["session_id"],
+                now,
+            )
+        await conn.execute(
+            """
+            UPDATE harness_runs
+            SET status = 'failed',
+                error_code = 'APPROVAL_EXPIRED',
+                error_message = 'Approval expired before a reviewer decision',
+                completed_at = $2,
+                updated_at = $2,
+                version = version + 1
+            WHERE run_id = $1 AND status = 'waiting_approval'
+            """,
+            run_id,
+            now,
+        )
+        return True
+
+    async def expire_pending_approvals(
+        self,
+        now: datetime,
+        escalation_seconds: int = 0,
+        *,
+        tenant_id: str | None = None,
+    ) -> int:
+        async with self._admin_acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
                     """
                     UPDATE harness_approvals
-                    SET escalated_at = $1
+                    SET status = 'expired', decided_at = $1
                     WHERE status = 'pending'
-                      AND escalated_at IS NULL
-                      AND created_at <= $1::timestamptz - ($2 * INTERVAL '1 second')
+                      AND expires_at IS NOT NULL
+                      AND expires_at <= $1
+                      AND (
+                          $2::text IS NULL
+                          OR EXISTS (
+                              SELECT 1 FROM harness_sessions s
+                              WHERE s.session_id = harness_approvals.session_id
+                                AND s.tenant_id = $2
+                          )
+                      )
+                    RETURNING run_id, tool_call_id, tool_name
                     """,
                     now,
-                    escalation_seconds,
+                    tenant_id,
                 )
+                if rows:
+                    approvals_by_run: dict[str, list[Any]] = {}
+                    for row in rows:
+                        approvals_by_run.setdefault(row["run_id"], []).append(row)
+                    for run_id, calls in approvals_by_run.items():
+                        await self._close_expired_approval_run(conn, run_id, now, calls)
+                if escalation_seconds > 0:
+                    await conn.execute(
+                        """
+                        UPDATE harness_approvals
+                        SET escalated_at = $1
+                        WHERE status = 'pending'
+                          AND escalated_at IS NULL
+                          AND created_at <= $1::timestamptz - ($2 * INTERVAL '1 second')
+                          AND (
+                              $3::text IS NULL
+                              OR EXISTS (
+                                  SELECT 1 FROM harness_sessions s
+                                  WHERE s.session_id = harness_approvals.session_id
+                                    AND s.tenant_id = $3
+                              )
+                          )
+                        """,
+                        now,
+                        escalation_seconds,
+                        tenant_id,
+                    )
         return len(rows)
 
     async def decide_approval(
@@ -1782,7 +1944,7 @@ class PostgresStorage(StorageBackend):
                     SELECT approval_id, run_id, session_id, step, tool_call_id,
                            tool_name, arguments_json, risk_level, reason, status,
                            reviewer, review_comment, created_at, decided_at,
-                           requester_id, expires_at, escalated_at
+                           requester_id, requester_subject, expires_at, escalated_at
                     FROM harness_approvals
                     WHERE approval_id = $1
                     FOR UPDATE
@@ -1807,8 +1969,11 @@ class PostgresStorage(StorageBackend):
                         approval_id,
                         now,
                     )
-                    # Commit the expiry state first; raising inside the
-                    # transaction would roll the status update back.
+                    # Commit the expiry state + run closure first; raising
+                    # inside the transaction would roll the status update back.
+                    await self._close_expired_approval_run(
+                        conn, existing.run_id, now, [existing]
+                    )
                     expired = True
                 else:
                     row = await conn.fetchrow(
@@ -1822,7 +1987,7 @@ class PostgresStorage(StorageBackend):
                         RETURNING approval_id, run_id, session_id, step, tool_call_id,
                                   tool_name, arguments_json, risk_level, reason, status,
                                   reviewer, review_comment, created_at, decided_at,
-                                  requester_id, expires_at, escalated_at
+                                  requester_id, requester_subject, expires_at, escalated_at
                         """,
                         approval_id,
                         new_status,
@@ -1936,6 +2101,7 @@ class PostgresStorage(StorageBackend):
             if isinstance(tool_roles_raw, list)
             else None
         )
+        requester_subject = str(meta.pop("_requester_subject", "") or "")
         execution_token = meta.pop("_execution_token", None)
         execution_started_raw = meta.pop("_execution_started_at", None)
         execution_started = (
@@ -1972,6 +2138,7 @@ class PostgresStorage(StorageBackend):
             attempts=int(row["attempts"]),
             budget=dict(budget) if isinstance(budget, dict) else None,
             tool_roles=tool_roles,
+            requester_subject=requester_subject,
         )
 
     @staticmethod
@@ -1999,6 +2166,7 @@ class PostgresStorage(StorageBackend):
             risk_level=RiskLevel(row["risk_level"]),
             reason=row["reason"],
             requester_id=row["requester_id"],
+            requester_subject=row["requester_subject"],
             expires_at=row["expires_at"],
             escalated_at=row["escalated_at"],
             status=ApprovalStatus(row["status"]),

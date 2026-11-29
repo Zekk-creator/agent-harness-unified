@@ -133,7 +133,7 @@ class TestApprovalAuthorizationJWT(unittest.TestCase):
             json={"approved": True, "reviewer": "alice"},
         )
         self.assertEqual(decided.status_code, 403)
-        self.assertEqual(decided.json()["error"]["code"], "APPROVAL_SELF_REVIEW")
+        self.assertEqual(decided.json()["error"]["code"], "APPROVAL_FORBIDDEN")
 
         resumed = self.client.post(
             f"/v1/runs/{run_id}/resume",
@@ -141,7 +141,7 @@ class TestApprovalAuthorizationJWT(unittest.TestCase):
             json={"approved": True, "reviewer": "alice"},
         )
         self.assertEqual(resumed.status_code, 403)
-        self.assertEqual(resumed.json()["error"]["code"], "APPROVAL_SELF_REVIEW")
+        self.assertEqual(resumed.json()["error"]["code"], "APPROVAL_FORBIDDEN")
 
 
 class TestApprovalAuthorizationAPIKey(unittest.TestCase):
@@ -231,15 +231,15 @@ class TestApprovalAuthorizationAPIKey(unittest.TestCase):
         self.assertEqual(allowed.status_code, 200, allowed.text)
         self.assertEqual(allowed.json()["reviewer"], "bob")
 
-    def test_api_key_approver_cannot_self_review_by_name(self) -> None:
+    def test_different_api_key_can_approve_even_with_matching_label(self) -> None:
         approval_id = self._paused_run()
-        denied = self.client.post(
+        allowed = self.client.post(
             f"/v1/approvals/{approval_id}/decide",
             headers={"X-API-Key": self.approver_key},
             json={"approved": True, "reviewer": "u1"},
         )
-        self.assertEqual(denied.status_code, 403)
-        self.assertEqual(denied.json()["error"]["code"], "APPROVAL_SELF_REVIEW")
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(allowed.json()["reviewer"], "u1")
 
     def test_tenant_admin_key_cannot_self_review(self) -> None:
         headers = {"X-API-Key": self.tenant_admin_key, "X-User-Id": "tenant-admin"}

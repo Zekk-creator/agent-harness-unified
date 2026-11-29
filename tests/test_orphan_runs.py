@@ -90,6 +90,33 @@ class TestOrphanRunCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reaped, 0)
         self.assertEqual((await storage.get_run(run.run_id)).status, RunStatus.PENDING)
 
+    async def test_terminal_reaper_cannot_be_resurrected(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="no-resurrect"))
+        run = await storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        storage._runs[run.run_id].updated_at = utc_now() - timedelta(seconds=600)
+        await storage.fail_stale_runs(utc_now() - timedelta(seconds=60))
+        failed = await storage.get_run(run.run_id)
+        failed.status = RunStatus.COMPLETED
+        from agent_harness.core.errors import ConcurrencyConflictError
+
+        with self.assertRaises(ConcurrencyConflictError):
+            await storage.update_run(failed)
+
+    async def test_touch_run_keeps_a_live_sync_run_alive(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="touch"))
+        run = await storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        storage._runs[run.run_id].updated_at = utc_now() - timedelta(seconds=600)
+        storage._runs[run.run_id].started_at = utc_now() - timedelta(seconds=600)
+        self.assertTrue(await storage.touch_run(run.run_id))
+        reaped = await storage.fail_stale_runs(utc_now() - timedelta(seconds=60))
+        self.assertEqual(reaped, 0)
+
     async def test_worker_leased_run_is_not_reaped(self) -> None:
         storage = InMemoryStorage()
         session = await storage.create_session(Session(title="leased"))

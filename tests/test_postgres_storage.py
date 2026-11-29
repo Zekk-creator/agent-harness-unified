@@ -165,6 +165,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
                 "017_tenant_agent_allowlist.sql",
                 "018_agent_spec_catalog.sql",
                 "019_run_events.sql",
+                "020_approval_requester_subject.sql",
             ],
         )
 

@@ -30,6 +30,7 @@ from agent_harness.core.types import (
     TenantQuota,
     TenantAgentGrant,
     TenantUsage,
+    ToolCall,
     ToolInvocation,
     TraceSpan,
     new_id,
@@ -498,6 +499,15 @@ class InMemoryStorage(StorageBackend):
                 raise ConcurrencyConflictError(
                     f"Worker lease for run '{run.run_id}' is no longer valid"
                 )
+            if (
+                existing.status
+                in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}
+                and run.status != existing.status
+            ):
+                raise ConcurrencyConflictError(
+                    f"Run '{run.run_id}' is already terminal "
+                    f"({existing.status.value})"
+                )
             updated = copy.deepcopy(run)
             updated.lease_owner = existing.lease_owner
             updated.lease_expires_at = existing.lease_expires_at
@@ -513,6 +523,28 @@ class InMemoryStorage(StorageBackend):
             updated.updated_at = utc_now()
             self._runs[updated.run_id] = updated
             return copy.deepcopy(updated)
+
+    async def renew_execution_lock(self, run_id: str, token: str) -> bool:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if (
+                run is None
+                or run.execution_token != token
+                or run.status
+                not in {RunStatus.WAITING_APPROVAL, RunStatus.RUNNING}
+            ):
+                return False
+            run.execution_started_at = utc_now()
+            run.updated_at = utc_now()
+            return True
+
+    async def touch_run(self, run_id: str) -> bool:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None or run.status != RunStatus.RUNNING:
+                return False
+            run.updated_at = utc_now()
+            return True
 
     async def get_run(
         self, run_id: str, *, tenant_id: str | None = None
@@ -888,7 +920,11 @@ class InMemoryStorage(StorageBackend):
             return copy.deepcopy(item)
 
     async def list_approvals(
-        self, *, run_id: str | None = None, tenant_id: str | None = None
+        self,
+        *,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 1000,
     ) -> list[ApprovalRequest]:
         async with self._lock:
             items = list(self._approvals.values())
@@ -902,10 +938,14 @@ class InMemoryStorage(StorageBackend):
                     and session.tenant_id == tenant_id
                 ]
             items.sort(key=lambda a: a.created_at)
-            return [copy.deepcopy(a) for a in items]
+            return [copy.deepcopy(a) for a in items[: max(1, min(limit, 5000))]]
 
     async def expire_pending_approvals(
-        self, now: datetime, escalation_seconds: int = 0
+        self,
+        now: datetime,
+        escalation_seconds: int = 0,
+        *,
+        tenant_id: str | None = None,
     ) -> int:
         async with self._lock:
             expired = 0
@@ -913,6 +953,10 @@ class InMemoryStorage(StorageBackend):
             for item in self._approvals.values():
                 if item.status != ApprovalStatus.PENDING:
                     continue
+                if tenant_id is not None:
+                    session = self._sessions.get(item.session_id)
+                    if session is None or session.tenant_id != tenant_id:
+                        continue
                 if item.expires_at is not None and item.expires_at <= now:
                     item.status = ApprovalStatus.EXPIRED
                     item.decided_at = now
@@ -930,6 +974,7 @@ class InMemoryStorage(StorageBackend):
                     run.run_id in expired_run_ids
                     and run.status == RunStatus.WAITING_APPROVAL
                 ):
+                    self._append_expired_tool_messages_locked(run, now)
                     run.status = RunStatus.FAILED
                     run.error_code = "APPROVAL_EXPIRED"
                     run.error_message = "Approval expired before a reviewer decision"
@@ -937,6 +982,56 @@ class InMemoryStorage(StorageBackend):
                     run.updated_at = now
                     run.version += 1
             return expired
+
+    def _append_expired_tool_messages_locked(
+        self, run: RunState, now: datetime
+    ) -> None:
+        messages = self._messages.setdefault(run.session_id, [])
+        completed = {
+            message.tool_call_id
+            for message in messages
+            if message.role == Role.TOOL
+            and message.run_id == run.run_id
+            and message.metadata.get("step") == run.current_step
+        }
+        calls = list(run.pending_tool_calls)
+        if not calls:
+            calls = [
+                ToolCall(
+                    id=approval.tool_call_id,
+                    name=approval.tool_name,
+                    arguments=approval.arguments,
+                )
+                for approval in self._approvals.values()
+                if approval.run_id == run.run_id
+            ]
+        inserted = False
+        for call in calls:
+            if call.id in completed:
+                continue
+            messages.append(
+                Message(
+                    role=Role.TOOL,
+                    name=call.name,
+                    tool_call_id=call.id,
+                    content=(
+                        f"[审批过期] 工具调用 '{call.name}' 未执行；"
+                        "如需继续请重新发起。"
+                    ),
+                    metadata={
+                        "approval_expired": True,
+                        "step": run.current_step,
+                    },
+                    run_id=run.run_id,
+                    seq_no=len(messages) + 1,
+                    created_at=now,
+                )
+            )
+            completed.add(call.id)
+            inserted = True
+        if inserted:
+            self._sessions[run.session_id].updated_at = now
+        run.pending_tool_calls = []
 
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
@@ -949,6 +1044,15 @@ class InMemoryStorage(StorageBackend):
             if item.status == ApprovalStatus.PENDING and item.expires_at and item.expires_at <= now:
                 item.status = ApprovalStatus.EXPIRED
                 item.decided_at = now
+                run = self._runs.get(item.run_id)
+                if run is not None and run.status == RunStatus.WAITING_APPROVAL:
+                    self._append_expired_tool_messages_locked(run, now)
+                    run.status = RunStatus.FAILED
+                    run.error_code = "APPROVAL_EXPIRED"
+                    run.error_message = "Approval expired before a reviewer decision"
+                    run.completed_at = now
+                    run.updated_at = now
+                    run.version += 1
                 raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
             if item.status != ApprovalStatus.PENDING:
                 raise ConcurrencyConflictError(

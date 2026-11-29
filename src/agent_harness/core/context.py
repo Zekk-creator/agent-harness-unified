@@ -60,6 +60,53 @@ class ContextManager:
         )
         return truncated, True
 
+    @staticmethod
+    def _repair_tool_pairs(messages: list[Message]) -> list[Message]:
+        """Normalize assistant(tool_calls)/tool replies before sending to providers.
+
+        A cancelled or expired HITL run can leave an assistant tool call without
+        its tool reply in durable history; strict providers reject the whole
+        conversation. Prompt construction repairs this view (storage history is
+        repaired separately when a run is closed).
+        """
+        repaired: list[Message] = []
+        i = 0
+        while i < len(messages):
+            message = messages[i]
+            if message.role == Role.ASSISTANT and message.tool_calls:
+                repaired.append(message)
+                expected = {call.id: call for call in message.tool_calls}
+                i += 1
+                seen: set[str] = set()
+                while i < len(messages) and messages[i].role == Role.TOOL:
+                    tool_message = messages[i]
+                    tool_id = tool_message.tool_call_id or ""
+                    if tool_id in expected and tool_id not in seen:
+                        repaired.append(tool_message)
+                        seen.add(tool_id)
+                    i += 1
+                for tool_id, call in expected.items():
+                    if tool_id not in seen:
+                        repaired.append(
+                            Message(
+                                role=Role.TOOL,
+                                name=call.name,
+                                tool_call_id=tool_id,
+                                content=(
+                                    "[harness] tool result unavailable "
+                                    "(cancelled, expired or lost); treat as not executed."
+                                ),
+                                metadata={"synthetic": True},
+                            )
+                        )
+            elif message.role == Role.TOOL:
+                # Orphan tool reply: no matching assistant tool_calls.
+                i += 1
+            else:
+                repaired.append(message)
+                i += 1
+        return repaired
+
     def build_context(
         self,
         *,
@@ -116,6 +163,7 @@ class ContextManager:
 
         kept_groups.reverse()
         selected_regular = [m for g in kept_groups for m in g]
+        selected_regular = self._repair_tool_pairs(selected_regular)
 
         final_messages: list[Message] = [system_msg]
         if dropped_count > 0:

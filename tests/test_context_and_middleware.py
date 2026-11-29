@@ -42,6 +42,26 @@ class TestContextAndMiddleware(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snapshot.messages[idx - 1].role, Role.ASSISTANT)
                 self.assertTrue(snapshot.messages[idx - 1].tool_calls)
 
+    def test_context_repairs_missing_and_orphan_tool_messages(self) -> None:
+        cm = ContextManager(max_context_tokens=4000)
+        history = [
+            Message(
+                role=Role.ASSISTANT,
+                content="calling",
+                tool_calls=[
+                    ToolCall(id="tc_missing", name="calculator", arguments={"expression": "1+1"})
+                ],
+            ),
+            Message(role=Role.TOOL, name="calculator", tool_call_id="tc_orphan", content="orphan"),
+            Message(role=Role.USER, content="continue"),
+        ]
+        snapshot = cm.build_context(system_prompt="sys", history=history)
+        tools = [m for m in snapshot.messages if m.role == Role.TOOL]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0].tool_call_id, "tc_missing")
+        self.assertTrue(tools[0].metadata.get("synthetic"))
+        self.assertNotIn("tc_orphan", [m.tool_call_id for m in tools])
+
     def test_tool_output_truncation(self) -> None:
         cm = ContextManager(tool_output_max_chars=100)
         big = "A" * 80 + "B" * 200 + "C" * 80

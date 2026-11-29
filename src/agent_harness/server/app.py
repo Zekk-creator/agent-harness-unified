@@ -82,6 +82,7 @@ _RESERVED_RUN_METADATA = {
     "_pending_approval_id",
     "_execution_token",
     "_execution_started_at",
+    "_requester_subject",
 }
 
 
@@ -112,6 +113,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.container = app_container
+    if (app_container.settings.env or "").lower() == "production":
+        # Do not expose the full admin/API schema by default in production.
+        app.docs_url = None
+        app.redoc_url = None
+        app.openapi_url = None
     jwt_verifier = (
         JWTVerifier(app_container.settings.jwt)
         if app_container.settings.jwt.enabled
@@ -121,6 +127,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     def request_principal(request: Request) -> dict[str, Any] | None:
         return getattr(request.state, "principal", None)
+
+    def principal_subject(principal: dict[str, Any] | None) -> str:
+        """Server-derived identity used for four-eyes checks, not client labels."""
+        if principal is None:
+            return "dev"
+        if principal.get("auth_type") == "jwt":
+            return f"user:{principal.get('user_id') or ''}"
+        if principal.get("auth_type") == "api_key":
+            return f"key:{principal.get('key_id') or ''}"
+        return "legacy"
 
     def principal_is_admin(principal: dict[str, Any] | None) -> bool:
         """Tenant/user admin role: may cross user boundaries inside one tenant."""
@@ -180,10 +196,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             reviewer = (requested or "").strip() or str(
                 principal.get("key_id") or principal.get("auth_type") or "api_key"
             )
+        if principal_is_platform_admin(principal):
+            return reviewer
+        subject = principal_subject(principal)
         if (
-            approval.requester_id
+            approval.requester_subject
+            and approval.requester_subject == subject
+        ) or (
+            not approval.requester_subject
+            and approval.requester_id
             and approval.requester_id == reviewer
-            and not principal_is_platform_admin(principal)
         ):
             raise ApprovalSelfReviewError(
                 "requester cannot approve their own request"
@@ -531,7 +553,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if jwt_verifier is not None and bearer:
             try:
                 principal = jwt_verifier.verify(bearer)
-            except JWTVerificationError as exc:
+            except JWTVerificationError:
                 METRICS.inc(
                     "harness_auth_failures_total", {"method": "jwt"}
                 )
@@ -541,7 +563,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         "error": {
                             "code": "UNAUTHORIZED",
                             "message": "invalid bearer token",
-                            "details": {"reason": str(exc)},
+                            "details": {},
                         }
                     },
                 )
@@ -659,8 +681,30 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def request_size_middleware(request: Request, call_next):
-        raw_length = request.headers.get("content-length")
-        if raw_length:
+        if request.method in {"POST", "PUT", "PATCH"}:
+            if request.headers.get("transfer-encoding"):
+                return JSONResponse(
+                    status_code=411,
+                    content={
+                        "error": {
+                            "code": "LENGTH_REQUIRED",
+                            "message": "chunked request bodies are not accepted; send Content-Length",
+                            "details": {},
+                        }
+                    },
+                )
+            raw_length = request.headers.get("content-length")
+            if not raw_length:
+                return JSONResponse(
+                    status_code=411,
+                    content={
+                        "error": {
+                            "code": "LENGTH_REQUIRED",
+                            "message": "Content-Length is required",
+                            "details": {},
+                        }
+                    },
+                )
             try:
                 length = int(raw_length)
             except ValueError:
@@ -684,6 +728,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if request.url.path.startswith("/v1"):
+            response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Pragma", "no-cache")
         return response
 
     @app.middleware("http")
@@ -995,6 +1042,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         title = req.title
         if agent_version and not agent_id:
             raise AgentSpecError("agent_version requires agent_id")
+        if not agent_id and app_container.settings.require_agent_spec:
+            raise AgentSpecError(
+                "This deployment requires an AgentSpec binding for new sessions",
+                code="AGENT_SPEC_REQUIRED",
+            )
         if agent_id:
             registry = await app_container.agent_catalog.load()
             spec = registry.get(agent_id, agent_version)
@@ -1084,10 +1136,22 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return {"session_id": session_id, "deleted": True}
 
     @app.get("/v1/sessions/{session_id}")
-    async def get_session(session_id: str, request: Request) -> dict[str, Any]:
+    async def get_session(
+        session_id: str,
+        request: Request,
+        message_limit: int = Query(200, ge=1, le=2000),
+    ) -> dict[str, Any]:
         session = await get_session_for_request(session_id, request)
-        messages = await app_container.storage.list_messages(session_id)
-        return {**session.to_dict(), "messages": [m.to_dict() for m in messages]}
+        messages, has_more = await app_container.storage.list_messages_page(
+            session_id,
+            message_limit,
+            tenant_id=request_tenant(request),
+        )
+        return {
+            **session.to_dict(),
+            "messages": [m.to_dict() for m in messages],
+            "messages_has_more": has_more,
+        }
 
     @app.get("/v1/sessions/{session_id}/agent")
     async def get_session_agent(session_id: str, request: Request) -> dict[str, Any]:
@@ -1136,6 +1200,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 metadata=req.metadata,
                 run_id=reserved_run_id,
                 roles=effective_roles,
+                requester_subject=principal_subject(request_principal(request)),
             )
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
@@ -1180,6 +1245,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 metadata=req.metadata,
                 run_id=reserved_run_id,
                 roles=effective_roles,
+                requester_subject=principal_subject(request_principal(request)),
             )
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
@@ -1228,6 +1294,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         metadata=req.metadata,
                         run_id=reserved_run_id,
                         roles=effective_roles,
+                        requester_subject=principal_subject(request_principal(request)),
                     ):
                         yield event.to_sse()
                 finally:
@@ -1268,8 +1335,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 # Only a pending decision needs review role/self-review checks.
                 # Resuming an already-approved/rejected run may be done by its owner.
                 if approval.status == ApprovalStatus.PENDING:
-                    reviewer = resolve_reviewer(approval, request, req.reviewer)
                     require_reviewer_role(request)
+                    reviewer = resolve_reviewer(approval, request, req.reviewer)
         decision = (
             ApprovalDecision(
                 approved=req.approved, reviewer=reviewer, comment=req.comment
@@ -1304,7 +1371,24 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 f"Run '{run_id}' is already terminal ({run_state.status.value})"
             )
 
+        if (
+            run_state.status == RunStatus.WAITING_APPROVAL
+            and run_state.execution_token
+        ):
+            # A resume is already executing this run; let the engine observe the
+            # sticky cancel flag and append its own tool placeholders.
+            requested = await app_container.storage.request_run_cancel(run_id)
+            if not requested:
+                raise ConcurrencyConflictError(
+                    f"Run '{run_id}' could not be cancelled"
+                )
+            latest = await app_container.storage.get_run(run_id)
+            return (latest or run_state).to_dict()
+
         if run_state.status in {RunStatus.PENDING, RunStatus.WAITING_APPROVAL}:
+            await app_container.runtime.append_cancelled_pending_tools(
+                run_state, reason="cancelled by operator"
+            )
             await app_container.storage.cancel_pending_approvals(run_id)
             run_state.status = RunStatus.CANCELLED
             run_state.cancel_requested = True
@@ -1456,15 +1540,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     # --- Approvals (HITL) ---
     @app.get("/v1/approvals")
     async def list_approvals(
-        request: Request, run_id: str | None = None
+        request: Request,
+        run_id: str | None = None,
+        limit: int = Query(100, ge=1, le=500),
     ) -> dict[str, Any]:
+        tenant = request_tenant(request)
         if run_id is not None:
             await get_run_for_request(run_id, request, allow_approver=True)
         await app_container.storage.expire_pending_approvals(
-            utc_now(), app_container.settings.runtime.approval_escalation_seconds
+            utc_now(),
+            app_container.settings.runtime.approval_escalation_seconds,
+            tenant_id=tenant,
         )
         items = await app_container.storage.list_approvals(
-            run_id=run_id, tenant_id=request_tenant(request)
+            run_id=run_id, tenant_id=tenant, limit=limit
         )
         tenant = request_tenant(request)
         if tenant:
@@ -1485,7 +1574,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         approval_id: str, req: DecideApprovalRequest, request: Request
     ) -> dict[str, Any]:
         await app_container.storage.expire_pending_approvals(
-            utc_now(), app_container.settings.runtime.approval_escalation_seconds
+            utc_now(),
+            app_container.settings.runtime.approval_escalation_seconds,
+            tenant_id=request_tenant(request),
         )
         approval = await app_container.storage.get_approval(
             approval_id, tenant_id=request_tenant(request)
@@ -1497,8 +1588,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         await get_run_for_request(
             approval.run_id, request, allow_approver=True
         )
-        reviewer = resolve_reviewer(approval, request, req.reviewer)
         require_reviewer_role(request)
+        reviewer = resolve_reviewer(approval, request, req.reviewer)
         updated = await app_container.storage.decide_approval(
             approval_id,
             ApprovalDecision(

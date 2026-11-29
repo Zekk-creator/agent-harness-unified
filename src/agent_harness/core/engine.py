@@ -163,6 +163,7 @@ class AgentRuntime:
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         roles: tuple[str, ...] | None = None,
+        requester_subject: str | None = None,
     ) -> RunState:
         """Execute a full agent run synchronously (awaiting completion or HITL pause)."""
         return await self.run_and_return(
@@ -172,6 +173,7 @@ class AgentRuntime:
             temperature=temperature,
             metadata=metadata,
             roles=roles,
+            requester_subject=requester_subject,
         )
 
     async def run_and_return(
@@ -184,6 +186,7 @@ class AgentRuntime:
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
+        requester_subject: str | None = None,
     ) -> RunState:
         """Execute a run and directly return the persisted RunState."""
         run_id_holder: list[str] = []
@@ -195,6 +198,7 @@ class AgentRuntime:
             metadata=metadata,
             run_id=run_id,
             roles=roles,
+            requester_subject=requester_subject,
         ):
             if not run_id_holder:
                 run_id_holder.append(event.run_id)
@@ -230,6 +234,7 @@ class AgentRuntime:
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
+        requester_subject: str | None = None,
     ) -> RunState:
         """把 run 放入 PENDING 队列，由后台 worker 执行。"""
         self.validate_input(user_input)
@@ -251,6 +256,7 @@ class AgentRuntime:
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
             tool_roles=effective_roles,
+            requester_subject=requester_subject or "",
         )
         encrypted_vault = await self._encrypt_vault(vault)
         return await self.storage.create_run_with_input(
@@ -320,6 +326,7 @@ class AgentRuntime:
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
         roles: tuple[str, ...] | None = None,
+        requester_subject: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Start a new run on an existing session and stream lifecycle/token events."""
         self.validate_input(user_input)
@@ -342,6 +349,7 @@ class AgentRuntime:
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
             tool_roles=effective_roles,
+            requester_subject=requester_subject or "",
         )
         encrypted_vault = await self._encrypt_vault(vault)
         run_state = await self.storage.create_run_with_input(
@@ -476,7 +484,15 @@ class AgentRuntime:
         pending_calls = list(run_state.pending_tool_calls)
 
         if approval.status == ApprovalStatus.APPROVED:
-            approved_ids.add(approval.tool_call_id)
+            approved_ids.add(
+                self._approval_binding(
+                    ToolCall(
+                        id=approval.tool_call_id,
+                        name=approval.tool_name,
+                        arguments=approval.arguments,
+                    )
+                )
+            )
         elif approval.status == ApprovalStatus.REJECTED:
             # 注入驳回消息并把该调用移出待执行队列；重试时按 tool_call_id 去重
             existing_messages = await self.storage.list_run_context_messages(
@@ -497,7 +513,11 @@ class AgentRuntime:
                         f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
                         f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
                     ),
-                    metadata={"approval_id": approval.approval_id, "approved": False},
+                    metadata={
+                        "approval_id": approval.approval_id,
+                        "approved": False,
+                        "step": approval.step,
+                    },
                 )
                 await self.storage.append_message(
                     run_state.session_id, rejection_msg, run_id=run_state.run_id
@@ -505,6 +525,9 @@ class AgentRuntime:
             pending_calls = [tc for tc in pending_calls if tc.id != approval.tool_call_id]
 
         run_state.pending_tool_calls = pending_calls
+        renew_task = asyncio.create_task(
+            self._renew_execution_lock(run_state.run_id, execution_token)
+        )
         # 关键：不在这里把 run 切成 RUNNING。
         # 等 pending 批次真正执行完再切，避免"状态已 RUNNING、工具未执行"时崩溃后永远无法恢复。
 
@@ -537,7 +560,29 @@ class AgentRuntime:
             ):
                 yield event
         finally:
+            renew_task.cancel()
+            try:
+                await renew_task
+            except asyncio.CancelledError:
+                pass
             await self._release_execution_lock(run_state.run_id, execution_token)
+
+    async def _renew_execution_lock(self, run_id: str, token: str) -> None:
+        stale_after = max(300.0, self.settings.run_timeout_seconds * 2.0)
+        interval = max(5.0, min(60.0, stale_after / 3.0))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = await self.storage.renew_execution_lock(run_id, token)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "failed to renew execution lock for run %s", run_id, exc_info=True
+                )
+                return
+            if not renewed:
+                return
 
     async def _build_context_with_summary(
         self,
@@ -785,6 +830,13 @@ class AgentRuntime:
 
                 # 2. Main ReAct / Tool-Use Loop
                 while True:
+                    if run_state.status == RunStatus.RUNNING and not await self.storage.touch_run(
+                        run_state.run_id
+                    ):
+                        raise HarnessError(
+                            "Run is no longer running (stale or terminal)",
+                            code="RUN_ORPHANED",
+                        )
                     if await self._is_cancel_requested(run_state):
                         raise RunCancelledError("Run cancelled by operator")
                     self._check_budgets(run_state, loop_start)
@@ -1014,11 +1066,12 @@ class AgentRuntime:
                 step=run_state.current_step,
                 data={"error_code": exc.code, "error_message": exc.message},
             )
-        except Exception as exc:
+        except Exception:
+            logger.exception("unhandled run failure for %s", run_state.run_id)
             await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
             run_state.error_code = "INTERNAL_ERROR"
-            run_state.error_message = f"{type(exc).__name__}: {exc}"
+            run_state.error_message = "Internal server error"
             run_state.completed_at = utc_now()
             run_state = await self.storage.update_run(run_state)
             await self._record_tenant_usage(session, run_state)
@@ -1058,10 +1111,46 @@ class AgentRuntime:
                     name=pending.name,
                     tool_call_id=pending.id,
                     content=content,
-                    metadata=metadata or {"unexecuted": True},
+                    metadata={
+                        **(metadata or {"unexecuted": True}),
+                        "step": run_state.current_step,
+                    },
                 ),
                 run_id=run_state.run_id,
             )
+
+    async def append_cancelled_pending_tools(
+        self, run_state: RunState, *, reason: str = "cancelled by operator"
+    ) -> None:
+        """Mark all currently pending tool calls as unexecuted.
+
+        The run was paused at HITL or cancelled before a batch started, so no
+        engine coroutine remains to append tool replies. Doing it here keeps the
+        durable assistant(tool_calls)/tool pairing valid for later runs.
+        """
+        pending = list(run_state.pending_tool_calls)
+        if not pending:
+            return
+        existing = await self.storage.list_run_context_messages(
+            run_state.session_id, run_state.run_id
+        )
+        completed = {
+            message.tool_call_id
+            for message in existing
+            if message.role == Role.TOOL
+            and message.run_id == run_state.run_id
+            and message.tool_call_id
+            and message.metadata.get("step") == run_state.current_step
+        }
+        await self._append_unexecuted_tool_messages(
+            run_state,
+            pending,
+            completed,
+            f"[用户取消] {reason}；该工具调用未执行",
+            metadata={"cancelled": True, "reason": reason},
+        )
+        run_state.pending_tool_calls = []
+        run_state.pending_approval_id = None
 
     async def _append_cancelled_tool_messages(
         self,
@@ -1147,6 +1236,7 @@ class AgentRuntime:
             if msg.role == Role.TOOL
             and msg.tool_call_id
             and msg.run_id == run_state.run_id
+            and msg.metadata.get("step") in (None, step)
         }
         completed_tool_call_ids = set(completed_tool_messages)
         fingerprints: list[str] = list(run_state.metadata.get("tool_fingerprints", []))
@@ -1162,6 +1252,19 @@ class AgentRuntime:
 
             if tool_call.id in completed_tool_call_ids:
                 existing_msg = completed_tool_messages[tool_call.id]
+                fingerprint = self._tool_fingerprint(tool_call)
+                if (
+                    existing_msg.name != tool_call.name
+                    or existing_msg.metadata.get("call_fingerprint") not in (
+                        None,
+                        fingerprint,
+                    )
+                ):
+                    raise HarnessError(
+                        f"Tool call id '{tool_call.id}' was reused with different "
+                        "name/arguments in the same step",
+                        code="DUPLICATE_TOOL_CALL_ID",
+                    )
                 events.append(
                     StreamEvent(
                         event="tool.completed",
@@ -1215,6 +1318,7 @@ class AgentRuntime:
                             name=pending.name,
                             tool_call_id=pending.id,
                             content=abort_text,
+                            metadata={"step": step, "loop_aborted": True},
                         ),
                         run_id=run_state.run_id,
                     )
@@ -1230,7 +1334,7 @@ class AgentRuntime:
             needs_hitl = (
                 is_allowed
                 and is_authorized
-                and tool_call.id not in approved_tool_call_ids
+                and self._approval_binding(tool_call) not in approved_tool_call_ids
                 and self.tool_registry.needs_approval(
                     tool_call.name,
                     require_for_high_risk=self.settings.require_approval_for_high_risk,
@@ -1249,6 +1353,9 @@ class AgentRuntime:
                     risk_level=risk,
                     reason=f"Tool '{tool_call.name}' ({risk.value} risk) requires operator approval.",
                     requester_id=tool_context.user_id,
+                    requester_subject=(
+                        run_state.requester_subject or tool_context.user_id
+                    ),
                     expires_at=(
                         utc_now() + timedelta(seconds=self.settings.approval_timeout_seconds)
                         if self.settings.approval_timeout_seconds > 0
@@ -1343,7 +1450,12 @@ class AgentRuntime:
                     name=tool_call.name,
                     tool_call_id=tool_call.id,
                     content=cached_output,
-                    metadata={"ok": cached_ok, "replayed": True},
+                    metadata={
+                        "ok": cached_ok,
+                        "replayed": True,
+                        "step": step,
+                        "call_fingerprint": fingerprint,
+                    },
                 )
                 await self.storage.append_message(
                     run_state.session_id, tool_msg, run_id=run_state.run_id
@@ -1379,16 +1491,24 @@ class AgentRuntime:
                 kind="tool",
                 attributes={"step": step, "tool_call_id": tool_call.id},
             ) as tool_span:
+                if run_state.status == RunStatus.RUNNING and not await self.storage.touch_run(
+                    run_state.run_id
+                ):
+                    raise HarnessError(
+                        "Run is no longer running (stale or terminal)",
+                        code="RUN_ORPHANED",
+                    )
                 tool_started = time.perf_counter()
                 result: ToolResult = await self.tool_executor.execute(
                     tool_call,
                     context=replace(tool_context, idempotency_key=idempotency_key),
                     allowed_tools=allowed_tools,
                 )
+                metric_tool = tool_call.name if spec is not None else "unknown"
                 METRICS.inc(
                     "harness_tool_calls_total",
                     {
-                        "tool": tool_call.name,
+                        "tool": metric_tool,
                         "status": "ok" if result.ok else "error",
                         "tenant": tool_context.tenant_id,
                     },
@@ -1396,7 +1516,7 @@ class AgentRuntime:
                 METRICS.observe(
                     "harness_tool_duration_seconds",
                     time.perf_counter() - tool_started,
-                    {"tool": tool_call.name, "tenant": tool_context.tenant_id},
+                    {"tool": metric_tool, "tenant": tool_context.tenant_id},
                 )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
                 # Persist newly discovered PII placeholders before the tool
@@ -1436,7 +1556,12 @@ class AgentRuntime:
                 name=tool_call.name,
                 tool_call_id=tool_call.id,
                 content=result.output,
-                metadata={"ok": result.ok, "attempts": result.attempts},
+                metadata={
+                    "ok": result.ok,
+                    "attempts": result.attempts,
+                    "step": step,
+                    "call_fingerprint": fingerprint,
+                },
             )
             await self.storage.append_message(
                 run_state.session_id, tool_msg, run_id=run_state.run_id
@@ -1477,6 +1602,10 @@ class AgentRuntime:
             f"offset={preview_len}, limit=2000) 分页读取] ..."
         )
         return preview, True
+
+    @classmethod
+    def _approval_binding(cls, tool_call: ToolCall) -> str:
+        return f"{tool_call.id}:{cls._tool_fingerprint(tool_call)}"
 
     @staticmethod
     def _tool_fingerprint(tool_call: ToolCall) -> str:

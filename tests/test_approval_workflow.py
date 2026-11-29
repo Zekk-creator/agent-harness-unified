@@ -168,7 +168,7 @@ class TestApprovalWorkflowHTTP(unittest.TestCase):
         run_id, _ = self._paused_run()
         self_review = self.client.post(
             f"/v1/runs/{run_id}/resume",
-            headers=self._headers("alice"),
+            headers=self._headers("alice", ("approver",)),
             json={"approved": True, "reviewer": "alice"},
         )
         self.assertEqual(self_review.status_code, 403)

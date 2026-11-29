@@ -140,7 +140,13 @@ def create_default_tools() -> list[ToolSpec]:
         risk_level=RiskLevel.LOW,
     )
     def scratchpad_set(args: ScratchpadSetArgs, ctx: ToolContext | None) -> dict[str, str]:
-        scratchpad[_scope(ctx, args.key)] = args.value
+        scoped_key = _scope(ctx, args.key)
+        if scoped_key not in scratchpad:
+            prefix = scoped_key[:3]
+            scoped_keys = [key for key in scratchpad if key[:3] == prefix]
+            if len(scoped_keys) >= 200:
+                scratchpad.pop(scoped_keys[0], None)
+        scratchpad[scoped_key] = args.value
         return {"status": "saved", "key": args.key}
 
     @tool(

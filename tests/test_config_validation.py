@@ -28,9 +28,17 @@ class TestConfigValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_container(HarnessSettings(storage_backend="bogus"))
 
-    def test_production_unsafe_defaults_log_warnings(self) -> None:
+    def test_production_requires_auth_and_warns_on_rls(self) -> None:
+        with self.assertRaises(ValueError):
+            HarnessSettings(
+                env="production", storage_backend="memory", provider="mock"
+            ).validate()
         settings = HarnessSettings(
-            env="production", storage_backend="memory", provider="mock"
+            env="production",
+            storage_backend="memory",
+            provider="mock",
+            auth_required=True,
+            runtime=RuntimeSettings(secret_key="x" * 32),
         )
         logger = logging.getLogger("agent_harness.config")
         records: list[logging.LogRecord] = []
@@ -46,8 +54,7 @@ class TestConfigValidation(unittest.TestCase):
         finally:
             logger.removeHandler(handler)
         messages = "\n".join(record.getMessage() for record in records)
-        self.assertIn("authentication is disabled", messages)
-        self.assertIn("PII vault encryption is disabled", messages)
+        self.assertIn("RLS is bypassed", messages)
 
 
 if __name__ == "__main__":

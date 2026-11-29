@@ -52,6 +52,7 @@ class TestFastAPIServer(unittest.TestCase):
             },
         )
         self.assertEqual(sess_resp.status_code, 201)
+        self.assertEqual(sess_resp.headers.get("cache-control"), "no-store")
         session = sess_resp.json()
         self.assertEqual(session["allowed_tools"], ["calculator", "execute_admin_action"])
         self.assertEqual(session["user_roles"], ["ops"])

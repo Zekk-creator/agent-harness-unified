@@ -62,7 +62,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–019（015 fencing，016 快照，017 白名单，018 DB 目录，019 run 事件）；
+├── migrations/                  # 001–020（015 fencing，016 快照，017 白名单，018 DB 目录，019 事件，020 审批主体）；
 │                                # 另有 harness_schema_migrations 由 migrate 自动创建/校验
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
@@ -241,13 +241,15 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
 | `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
-| `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key） |
+| `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key）；`HARNESS_ENV=production` 时缺失认证配置会启动失败 |
 | `HARNESS_PLATFORM_ADMIN_ROLE` | platform-admin | 全局 Agent 目录的平台管理角色；租户 admin Key 不继承 |
 | `HARNESS_CORS_ORIGINS` | 空 | 逗号分隔的浏览器 Origin；空则关闭 CORS |
-| `HARNESS_MAX_REQUEST_BYTES` | 1000000 | HTTP 请求体上限（字节） |
+| `HARNESS_BIND_HOST` | 127.0.0.1 | Docker Compose 暴露 API 的宿主地址；对外部署需自行改 0.0.0.0/反代 |
+| `HARNESS_MAX_REQUEST_BYTES` | 1000000 | HTTP 请求体上限（字节）；拒绝 chunked/无 Content-Length |
+| `HARNESS_REQUIRE_AGENT_SPEC` | false | 新会话必须绑定 AgentSpec，禁止 legacy inline 会话绕过租户白名单 |
 | `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
 | `HARNESS_JWT_ENABLED` | false | 启用用户级 JWT/OIDC 验签 |
-| `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
+| `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；`HARNESS_ENV=production` 时必须有 secret 或 KMS，否则启动失败 |
 | `HARNESS_LOG_LEVEL` | INFO | `harness serve` 及容器启动时应用的应用日志级别 |
 
 ## HTTP & SSE
@@ -533,17 +535,20 @@ Authorization: Bearer {HARNESS_KMS_TOKEN}
 
 高危工具触发 HITL 后，审批记录包含：
 
-- `requester_id`：发起人（来自 session user）；
-- `reviewer`：实际审批人（JWT 模式下来自 token，不信任 body）；
+- `requester_id`：展示用发起人标签（session user）；
+- `requester_subject`：服务端认证主体（`user:<sub>` / `key:<key_id>` / `legacy`），四眼校验用它；
+- `reviewer`：实际审批人标签（JWT 模式下来自 token，不信任 body）；
 - `expires_at`：超过 `HARNESS_APPROVAL_TIMEOUT_SECONDS`（默认 3600s）后过期；
 - `escalated_at`：超过 `HARNESS_APPROVAL_ESCALATION_SECONDS` 后标记升级（默认关闭）。
 
 行为：
 
-- 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（仅平台管理员可覆盖）；
+- 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（按认证主体比较；API Key 场景同一
+  Key 即使伪造 `requester_id`/`reviewer` 标签也不能自批，只有平台管理员可覆盖）；
 - 审批过期后 decide/resume → `410 APPROVAL_EXPIRED`；
 - `approver`（`HARNESS_APPROVAL_APPROVER_ROLE`）和 `admin` 可跨用户读取/处理审批；
-- 审批列表在读取时惰性过期/升级；维护任务也会周期处理过期/升级；外部邮件/IM 通知尚未接入。
+- 审批列表在读取时按当前租户惰性过期/升级（有 `limit`），维护任务全局周期处理；
+  外部邮件/IM 通知尚未接入。
 
 ## 认证与租户隔离
 
@@ -667,8 +672,7 @@ async def sync_order(order_id: str) -> dict[str, str]:
      或手工给 app 角色补授权；`harness_schema_migrations` 保持 owner-only。
    - 不配置 `HARNESS_POSTGRES_APP_DSN` 时使用 owner 连接池（开发模式，RLS 被绕过）；
    - worker 用 owner/bypass 连接池跨租户 claim，执行 run 时切换 tenant context；
-   - API 租户上下文来自认证主体；生产环境应开启 `HARNESS_AUTH_REQUIRED=true`，
-     否则无 tenant 的请求在 app role 下会被 RLS 拒绝。
+   - API 租户上下文来自认证主体；`HARNESS_ENV=production` 且没有任何认证配置会直接启动失败。
 
 ## KMS
 
@@ -761,14 +765,15 @@ uv run ruff check src tests
   该租户新会话会得到 404，需要先调整 allowlist。
 - `harness_agent_specs` 没有 RLS（平台目录），通过 admin API/CLI 控制写入；app 角色只需要
   SELECT，迁移后同样需要重跑 `rls-setup` 或补授权。`created_by` 仅记录发布者，没有完整变更历史。
-- 管理接口在未配置认证时开放（开发模式）；生产应开启 `HARNESS_AUTH_REQUIRED` 并给平台管理账号
-  `platform-admin` 角色。租户级 Key 的 `admin` 只代表租户管理员，不允许写全局 `harness_agent_specs`。
+- 管理接口在未配置认证时开放（开发模式）；生产配置缺少认证会启动失败，生产应开启
+  `HARNESS_AUTH_REQUIRED` 并给平台管理账号 `platform-admin` 角色。租户级 Key 的 `admin`
+  只代表租户管理员，不允许写全局 `harness_agent_specs`。
 - 静态 entry point spec 不能通过管理 API 停用，只能改代码/移除 entry point；DB 目录存完整
   spec（含 prompt），依赖数据库访问控制保护。
 - 租户 allowlist 无策略行时 allow-all；首次设置后进入 allowlist 模式，未列出的 Agent 不可见。
   owner/CLI 写入绕过 RLS，app 角色读取受策略约束。
-- allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
-  需要完全禁用 inline 会话时，应在网关/认证层另加控制。
+- allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）默认仍可用。
+  需要完全禁用 inline 会话时，设置 `HARNESS_REQUIRE_AGENT_SPEC=true`，或在网关/认证层另加控制。
 - Session 快照存 JSONB（含 prompt/tools/model/limits）；`GET /v1/sessions/{id}` 只返回
   `agent_id`/`agent_version`/`agent_spec_hash`，完整快照通过
   `GET /v1/sessions/{id}/agent` 查看（受会话权限保护）。`AgentSpec.metadata` 未加密，不要放密钥。
@@ -777,9 +782,12 @@ uv run ruff check src tests
   生产环境应开启 `HARNESS_AUTH_REQUIRED=true`。
 - 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
-- 审批记录区分申请人/审批人并禁止自审；工具执行角色取 run 创建时
-  （session 角色 ∩ 调用方当前角色）的快照，不以审批人角色提权。
+- 审批记录区分申请人/审批人并按服务端认证主体禁止自审；工具执行角色取 run 创建时
+  （session 角色 ∩ 调用方当前角色）的快照，不以审批人角色提权；审批同时绑定
+  `tool_call_id + tool_name + arguments fingerprint`，同名 id 换参数会重新审批。
 - token 估算为启发式；provider 返回 usage 时以 usage 为准，缺失时用上下文/输出启发式兜底。
+- API 响应默认 `Cache-Control: no-store`；请求体必须带 `Content-Length`，chunked 请求返回 411；
+  超过 `HARNESS_MAX_REQUEST_BYTES` 返回 413。生产默认关闭 `/docs`/`/openapi.json`。
 - Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
   后台 worker 已独立，但一次 run 仍由单个 worker 进程执行。
 - 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回
@@ -791,7 +799,8 @@ uv run ruff check src tests
   外部调用可能无法强制中止，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。
 - 租约 fencing 只保护 run 状态写入；失租 worker 仍可能完成一次在途调用并追加消息。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
-- 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
+- 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。`/metrics` 不要求
+  API Key（tenant/tool 标签已做未知工具收敛），生产应只在内网/反代暴露；`/docs` 在 production 关闭。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
 - Python SDK 目前是同步客户端；插件通过 entry point 加载，插件本身需要安装在运行环境里。
 - RLS 策略需要非 owner 数据库角色才生效；当前开发默认 owner 会绕过策略。

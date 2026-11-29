@@ -144,6 +144,7 @@ class HarnessSettings:
     auth_required: bool = False
     cors_origins: tuple[str, ...] = ()
     max_request_bytes: int = 1_000_000
+    require_agent_spec: bool = False
     # Global AgentSpec catalog is platform-level, not tenant-level: only this
     # role (or the deployment-wide legacy API key) may publish/disable agents.
     platform_admin_role: str = "platform-admin"
@@ -238,6 +239,14 @@ class HarnessSettings:
             errors.append("HARNESS_MAX_REQUEST_BYTES must be >= 1")
         if self.openai.timeout_seconds <= 0:
             errors.append("HARNESS_OPENAI_TIMEOUT_SECONDS must be > 0")
+        if (
+            self.stale_run_seconds > 0
+            and self.openai.timeout_seconds >= self.stale_run_seconds
+        ):
+            errors.append(
+                "HARNESS_OPENAI_TIMEOUT_SECONDS must be less than "
+                "HARNESS_STALE_RUN_SECONDS"
+            )
         if self.openai.max_retries < 0:
             errors.append("HARNESS_OPENAI_MAX_RETRIES must be >= 0")
         if not 0.0 <= self.otel.sample_ratio <= 1.0:
@@ -246,15 +255,25 @@ class HarnessSettings:
             errors.append(
                 "HARNESS_JWT_ENABLED requires HARNESS_JWT_SECRET or HARNESS_JWT_JWKS_URL"
             )
+        if (self.env or "").lower() == "production":
+            if not (self.auth_required or self.api_key or self.jwt.enabled):
+                errors.append(
+                    "HARNESS_ENV=production requires HARNESS_AUTH_REQUIRED=true "
+                    "or a configured API key/JWT"
+                )
+            if not (
+                self.runtime.secret_key
+                or self.runtime.kms_url
+                or self.runtime.kms_aws_key_id
+            ):
+                errors.append(
+                    "HARNESS_ENV=production requires HARNESS_SECRET_KEY or KMS "
+                    "for PII vault encryption"
+                )
         if errors:
             raise ValueError("Invalid harness configuration: " + "; ".join(errors))
 
         if (self.env or "").lower() == "production":
-            if not self.auth_required and not self.api_key and not self.jwt.enabled:
-                logger.warning(
-                    "HARNESS_ENV=production but API authentication is disabled; "
-                    "set HARNESS_AUTH_REQUIRED=true and issue tenant keys"
-                )
             if (
                 not self.runtime.secret_key
                 and not self.runtime.kms_url
@@ -303,6 +322,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             if item.strip()
         ),
         max_request_bytes=_env_int("HARNESS_MAX_REQUEST_BYTES", 1_000_000),
+        require_agent_spec=_env_bool("HARNESS_REQUIRE_AGENT_SPEC", False),
         platform_admin_role=os.getenv(
             "HARNESS_PLATFORM_ADMIN_ROLE", "platform-admin"
         ).strip()

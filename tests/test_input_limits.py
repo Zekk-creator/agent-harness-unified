@@ -58,6 +58,18 @@ class TestInputLimits(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         self.assertEqual(response.json()["error"]["code"], "REQUEST_TOO_LARGE")
 
+    def test_chunked_and_missing_length_are_rejected(self) -> None:
+        chunked = self.client.post(
+            "/v1/sessions",
+            content=b'{"title":"x"}',
+            headers={
+                "Content-Type": "application/json",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        self.assertEqual(chunked.status_code, 411)
+        self.assertEqual(chunked.json()["error"]["code"], "LENGTH_REQUIRED")
+
     def test_oversized_session_fields_and_limit_are_rejected(self) -> None:
         self.assertEqual(
             self.client.post(

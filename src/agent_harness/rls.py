@@ -84,13 +84,8 @@ async def setup_rls_role(
             f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema_name}" '
             f'TO "{role_name}"'
         )
-        await conn.execute(
-            f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema_name}" GRANT '
-            f'SELECT, INSERT, UPDATE, DELETE ON TABLES TO "{role_name}"'
-        )
-        await conn.execute(
-            f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema_name}" GRANT '
-            f'USAGE, SELECT ON SEQUENCES TO "{role_name}"'
-        )
+        # Deliberately no ALTER DEFAULT PRIVILEGES: a blanket default would
+        # grant DML on future global catalog tables too. New tables require an
+        # explicit rerun of rls-setup after migrations.
     finally:
         await conn.close()

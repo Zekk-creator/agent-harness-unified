@@ -42,6 +42,7 @@ from agent_harness.core.types import (
     Session,
     TenantAgentGrant,
     TenantQuota,
+    ToolCall,
     ToolInvocation,
     StreamEvent,
     utc_now,
@@ -765,7 +766,15 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_expired_approval_fails_waiting_run(self) -> None:
         session = await self.storage.create_session(Session(title="expiry"))
         run = await self.storage.create_run(
-            RunState(session_id=session.session_id, status=RunStatus.WAITING_APPROVAL)
+            RunState(
+                session_id=session.session_id,
+                status=RunStatus.WAITING_APPROVAL,
+                pending_tool_calls=[
+                    ToolCall(
+                        id="expired-call", name="danger", arguments={}
+                    )
+                ],
+            )
         )
         now = utc_now()
         await self.storage.create_approval(
@@ -787,6 +796,10 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded.status, RunStatus.FAILED)
         self.assertEqual(loaded.error_code, "APPROVAL_EXPIRED")
         self.assertIsNotNone(loaded.completed_at)
+        messages = await self.storage.list_messages(session.session_id)
+        replies = [m for m in messages if m.role.value == "tool"]
+        self.assertEqual([m.tool_call_id for m in replies], ["expired-call"])
+        self.assertTrue(replies[0].metadata.get("approval_expired"))
 
     async def test_decide_approval_works_with_single_connection_pool(self) -> None:
         session = await self.storage.create_session(Session(title="single-pool"))
@@ -910,7 +923,11 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_create_run_with_input_is_atomic(self) -> None:
         session = await self.storage.create_session(Session(title="atomic-pg"))
-        run = RunState(session_id=session.session_id, status=RunStatus.PENDING)
+        run = RunState(
+            session_id=session.session_id,
+            status=RunStatus.PENDING,
+            requester_subject="key:test-key",
+        )
         vault = {"forward_map": {"13812345678": "[PHONE_1]"}}
         await self.storage.create_run_with_input(
             run,
@@ -921,6 +938,10 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         messages = await self.storage.list_messages(session.session_id)
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0].run_id, run.run_id)
+        self.assertEqual(
+            (await self.storage.get_run(run.run_id)).requester_subject,
+            "key:test-key",
+        )
         self.assertEqual(
             (await self.storage.get_session(session.session_id)).pii_vault, vault
         )
@@ -1001,6 +1022,16 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncpg.InsufficientPrivilegeError):
                     await conn.execute(
                         "SELECT COUNT(*) FROM harness_schema_migrations"
+                    )
+            # A table created after rls-setup must not inherit DML grants.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "CREATE TABLE harness_future_table (id INTEGER PRIMARY KEY)"
+                )
+            async with app_pool.acquire() as conn:
+                with self.assertRaises(asyncpg.InsufficientPrivilegeError):
+                    await conn.execute(
+                        "INSERT INTO harness_future_table (id) VALUES (1)"
                     )
             with tenant_context("tenant-a"):
                 created = await app_storage.create_session(

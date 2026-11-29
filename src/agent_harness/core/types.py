@@ -389,6 +389,7 @@ class ApprovalRequest:
     risk_level: RiskLevel
     reason: str = ""
     requester_id: str = ""
+    requester_subject: str = ""
     expires_at: datetime | None = None
     escalated_at: datetime | None = None
     approval_id: str = field(default_factory=lambda: new_id("appr"))
@@ -410,6 +411,7 @@ class ApprovalRequest:
             "risk_level": self.risk_level.value,
             "reason": self.reason,
             "requester_id": self.requester_id,
+            "requester_subject": self.requester_subject,
             "status": self.status.value,
             "reviewer": self.reviewer,
             "review_comment": self.review_comment,
@@ -458,6 +460,8 @@ class RunState:
     # 创建 run 时冻结的调用方角色（与 session 角色取交集），worker/resume 使用
     # 该快照执行工具 RBAC，避免会话创建后角色被撤销仍继续生效。
     tool_roles: tuple[str, ...] | None = None
+    # 认证主体标识（服务端写入），用于审批四眼原则，不放入 to_dict。
+    requester_subject: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

@@ -22,6 +22,7 @@ from agent_harness.core.errors import (
     AgentSpecRoleDeniedError,
     AgentSpecTenantDeniedError,
     ApprovalExpiredError,
+    ApprovalForbiddenError,
     ApprovalSelfReviewError,
     ConcurrencyConflictError,
     ConflictError,
@@ -92,20 +93,41 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             or app_container.settings.runtime.approval_approver_role in roles
         )
 
+    def require_reviewer_role(request: Request) -> None:
+        """Only approver/admin credentials may decide or resume a pending approval.
+
+        In dev mode (no authentication configured) the local operator is trusted.
+        """
+        principal = request_principal(request)
+        if principal is None:
+            return
+        if not principal_can_review(principal):
+            raise ApprovalForbiddenError(
+                "approver or admin role is required to decide an approval"
+            )
+
     def resolve_reviewer(approval, request: Request, requested: str) -> str:
         principal = request_principal(request)
-        if principal is not None and principal.get("auth_type") == "jwt":
+        if principal is None:
+            # Dev mode without auth: keep operator-supplied reviewer label.
+            return requested
+        if principal.get("auth_type") == "jwt":
             reviewer = str(principal["user_id"])
-            if (
-                approval.requester_id
-                and approval.requester_id == reviewer
-                and not principal_is_admin(principal)
-            ):
-                raise ApprovalSelfReviewError(
-                    "requester cannot approve their own request"
-                )
-            return reviewer
-        return requested
+        else:
+            # DB/legacy API keys have no human identity. Use the supplied label
+            # for the audit trail, falling back to the key/auth type.
+            reviewer = (requested or "").strip() or str(
+                principal.get("key_id") or principal.get("auth_type") or "api_key"
+            )
+        if (
+            approval.requester_id
+            and approval.requester_id == reviewer
+            and not principal_is_admin(principal)
+        ):
+            raise ApprovalSelfReviewError(
+                "requester cannot approve their own request"
+            )
+        return reviewer
 
     def request_tenant(request: Request) -> str | None:
         principal = request_principal(request)
@@ -549,6 +571,15 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.exception_handler(GuardrailViolationError)
     async def _guardrail_handler(_: Request, exc: GuardrailViolationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+        )
+
+    @app.exception_handler(ApprovalForbiddenError)
+    async def _approval_forbidden_handler(
+        _: Request, exc: ApprovalForbiddenError
+    ) -> JSONResponse:
         return JSONResponse(
             status_code=403,
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
@@ -1022,9 +1053,18 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if req.approved is not None:
             target_approval_id = req.approval_id or run_state.pending_approval_id
             if target_approval_id:
-                approval = await app_container.storage.get_approval(target_approval_id)
-                if approval is not None:
+                approval = await app_container.storage.get_approval(
+                    target_approval_id, tenant_id=request_tenant(request)
+                )
+                if approval is None or approval.run_id != run_id:
+                    raise NotFoundError(
+                        f"Approval '{target_approval_id}' not found for run '{run_id}'"
+                    )
+                # Only a pending decision needs review role/self-review checks.
+                # Resuming an already-approved/rejected run may be done by its owner.
+                if approval.status == ApprovalStatus.PENDING:
                     reviewer = resolve_reviewer(approval, request, req.reviewer)
+                    require_reviewer_role(request)
         decision = (
             ApprovalDecision(
                 approved=req.approved, reviewer=reviewer, comment=req.comment
@@ -1132,6 +1172,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             approval.run_id, request, allow_approver=True
         )
         reviewer = resolve_reviewer(approval, request, req.reviewer)
+        require_reviewer_role(request)
         updated = await app_container.storage.decide_approval(
             approval_id,
             ApprovalDecision(

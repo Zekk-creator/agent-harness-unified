@@ -384,9 +384,14 @@ class AgentRuntime:
         if not target_approval_id:
             raise HarnessError(f"Run '{run_id}' has no pending approval_id", code="INVALID_RUN_STATE")
 
-        approval = await self.storage.get_approval(target_approval_id)
+        approval = await self.storage.get_approval(
+            target_approval_id, tenant_id=session.tenant_id
+        )
         if approval is None:
             raise NotFoundError(f"Approval '{target_approval_id}' not found")
+        if approval.run_id != run_id or approval.session_id != run_state.session_id:
+            # An approval id from another run/session must never decide this run.
+            raise NotFoundError(f"Approval '{target_approval_id}' not found for run '{run_id}'")
         if approval.status == ApprovalStatus.EXPIRED:
             raise ApprovalExpiredError(
                 f"Approval '{target_approval_id}' has expired"
@@ -417,7 +422,9 @@ class AgentRuntime:
                 run_state.session_id, run_state.run_id
             )
             already_notified = any(
-                msg.role == Role.TOOL and msg.tool_call_id == approval.tool_call_id
+                msg.role == Role.TOOL
+                and msg.tool_call_id == approval.tool_call_id
+                and msg.run_id == run_state.run_id
                 for msg in existing_messages
             )
             if not already_notified:

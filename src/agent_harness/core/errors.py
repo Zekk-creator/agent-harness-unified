@@ -56,6 +56,12 @@ class ApprovalSelfReviewError(HarnessError):
     code = "APPROVAL_SELF_REVIEW"
 
 
+class ApprovalForbiddenError(HarnessError):
+    """Raised when the caller lacks the approver/admin role for a decision."""
+
+    code = "APPROVAL_FORBIDDEN"
+
+
 class ApprovalExpiredError(HarnessError):
     """Raised when an approval decision arrives after its deadline."""
 

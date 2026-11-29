@@ -601,6 +601,45 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             "tools": [spec.to_metadata_dict() for spec in app_container.tool_registry.list_specs()]
         }
 
+    # --- Agents (discovery only; specs are registered via entry points) ---
+    @app.get("/v1/agents")
+    async def list_agents() -> dict[str, Any]:
+        registry = app_container.agent_registry
+        return {
+            "agents": [
+                {
+                    **spec.public_dict(),
+                    "latest": registry.latest_version(spec.agent_id) == spec.version,
+                }
+                for spec in registry.list_specs()
+            ]
+        }
+
+    @app.get("/v1/agents/{agent_id}")
+    async def get_agent(agent_id: str, version: str | None = None) -> dict[str, Any]:
+        registry = app_container.agent_registry
+        latest = registry.latest_version(agent_id)
+        if version is not None:
+            spec = registry.get(agent_id, version)
+            return {
+                "agent": {**spec.public_dict(), "latest": spec.version == latest},
+                "latest_version": latest,
+            }
+        specs = registry.versions(agent_id)
+        if not specs:
+            raise AgentSpecNotFoundError(
+                f"AgentSpec '{agent_id}' is not registered",
+                details={"agent_id": agent_id},
+            )
+        return {
+            "agent_id": agent_id,
+            "latest_version": latest,
+            "versions": [
+                {**spec.public_dict(), "latest": spec.version == latest}
+                for spec in specs
+            ],
+        }
+
     # --- Sessions ---
     @app.post("/v1/sessions", status_code=201)
     async def create_session(req: CreateSessionRequest, request: Request) -> dict[str, Any]:
@@ -622,10 +661,14 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         agent_id = req.agent_id
         agent_version = req.agent_version
-        agent_spec: dict[str, Any] = {}
-        agent_spec_hash: str | None = None
-        system_prompt = req.system_prompt
-        allowed_tools = req.allowed_tools
+        session_fields: dict[str, Any] = {
+            "system_prompt": req.system_prompt,
+            "allowed_tools": req.allowed_tools,
+            "agent_id": None,
+            "agent_version": None,
+            "agent_spec": {},
+            "agent_spec_hash": None,
+        }
         title = req.title
         if agent_version and not agent_id:
             raise AgentSpecError("agent_version requires agent_id")
@@ -637,26 +680,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 session_roles=user_roles,
             )
             # Binding an AgentSpec: prompt/tools/model come from the pinned spec.
-            agent_id = spec.agent_id
-            agent_version = spec.version
-            system_prompt = resolved.system_prompt
-            allowed_tools = list(resolved.allowed_tools)
-            agent_spec = resolved.snapshot()
-            agent_spec_hash = resolved.snapshot_hash
+            session_fields = resolved.session_fields()
             title = title or spec.description or spec.agent_id
 
         session = Session(
             tenant_id=request_tenant(request) or req.tenant_id,
             user_id=user_id,
             title=title,
-            system_prompt=system_prompt,
-            allowed_tools=allowed_tools,
             user_roles=user_roles,
             metadata=req.metadata,
-            agent_id=agent_id,
-            agent_version=agent_version,
-            agent_spec=agent_spec,
-            agent_spec_hash=agent_spec_hash,
+            **session_fields,
         )
         with tenant_context(session.tenant_id):
             created = await app_container.storage.create_session(session)

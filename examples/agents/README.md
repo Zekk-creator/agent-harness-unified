@@ -24,6 +24,19 @@ curl -X POST http://localhost:8000/v1/sessions \
   -d '{"agent_id":"ops-copilot","agent_version":"1","user_roles":["ops"]}'
 ```
 
+Discover registered agents (read-only, no prompts):
+
+```bash
+curl http://localhost:8000/v1/agents
+curl http://localhost:8000/v1/agents/ops-copilot
+```
+
+Or run once from the CLI:
+
+```bash
+harness run --agent ops-copilot --role ops "Calculate 2+2"
+```
+
 Semantics:
 
 - `agent_version` omitted → newest registered version; the session then pins it.

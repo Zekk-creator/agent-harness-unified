@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import time
 import unittest
 from unittest.mock import patch
 
+from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
+from agent_harness.cli import cli
 from agent_harness.config import HarnessSettings, RuntimeSettings
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.errors import (
@@ -277,6 +280,29 @@ class TestAgentSpecHTTP(unittest.TestCase):
         self.assertEqual(body["model"], "spec-model-v2")
         self.assertAlmostEqual(body["temperature"], 0.7)
 
+    def test_agent_discovery_endpoints(self) -> None:
+        listing = self.client.get("/v1/agents")
+        self.assertEqual(listing.status_code, 200)
+        agents = listing.json()["agents"]
+        ops = [item for item in agents if item["agent_id"] == "ops-copilot"]
+        self.assertEqual([item["version"] for item in ops], ["1", "2"])
+        self.assertEqual([item["latest"] for item in ops], [False, True])
+        self.assertNotIn("system_prompt", ops[0])
+        self.assertNotIn("metadata", ops[0])
+        self.assertEqual(len(ops[0]["fingerprint"]), 64)
+
+        detail = self.client.get("/v1/agents/ops-copilot").json()
+        self.assertEqual(detail["latest_version"], "2")
+        self.assertEqual(len(detail["versions"]), 2)
+
+        pinned = self.client.get("/v1/agents/ops-copilot", params={"version": "1"}).json()
+        self.assertEqual(pinned["agent"]["version"], "1")
+        self.assertFalse(pinned["agent"]["latest"])
+
+        missing = self.client.get("/v1/agents/missing")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"]["code"], "AGENT_SPEC_NOT_FOUND")
+
     def test_legacy_session_without_spec_still_works(self) -> None:
         response = self.client.post(
             "/v1/sessions",
@@ -300,6 +326,48 @@ class TestAgentSpecHTTP(unittest.TestCase):
         request = self.provider.recorded_requests[-1]
         self.assertEqual(request.model, "legacy-model")
         self.assertAlmostEqual(request.temperature, 0.5)
+
+
+class TestCLIAgentSpec(unittest.TestCase):
+    def _invoke(self, args: list[str]):
+        return CliRunner().invoke(
+            cli,
+            ["run", *args],
+            env={
+                "HARNESS_STORAGE_BACKEND": "memory",
+                "HARNESS_PROVIDER": "mock",
+                "HARNESS_WORKER_ENABLED": "false",
+                "HARNESS_MAINTENANCE_ENABLED": "false",
+                "HARNESS_AUTH_REQUIRED": "false",
+            },
+        )
+
+    def test_cli_runs_with_bound_agent_spec(self) -> None:
+        with patch(
+            "agent_harness.server.deps.load_agent_specs", return_value=[_spec()]
+        ):
+            result = self._invoke(
+                ["--agent", "ops-copilot", "--role", "ops", "--json-output", "hello"]
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.output)
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["model"], "spec-model")
+        self.assertAlmostEqual(payload["temperature"], 0.7)
+
+    def test_cli_rejects_missing_role_and_model_override(self) -> None:
+        with patch(
+            "agent_harness.server.deps.load_agent_specs", return_value=[_spec()]
+        ):
+            denied = self._invoke(["--agent", "ops-copilot", "hello"])
+        self.assertNotEqual(denied.exit_code, 0)
+        self.assertIn("requires one of roles", denied.output)
+
+        override = self._invoke(
+            ["--agent", "ops-copilot", "--role", "ops", "--model", "x", "hello"]
+        )
+        self.assertEqual(override.exit_code, 2)
+        self.assertIn("cannot be combined", override.output)
 
 
 if __name__ == "__main__":

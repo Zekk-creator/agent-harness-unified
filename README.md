@@ -78,7 +78,7 @@ agent-harness-unified/
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
 ├── examples/agents/             # AgentSpec entry point 示例
-└── tests/                       # 127 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
+└── tests/                       # 130 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
 ```
 
 ## 快速开始
@@ -159,6 +159,7 @@ curl -X POST http://localhost:8000/v1/sessions \
 - `required_roles` 是 any-of，按调用方角色校验；
 - spec 预算只能收紧平台上限，运行时取两者最小值；
 - 未带 `agent_id` 的会话保持旧的 inline prompt/tools 行为；
+- CLI 也可直接绑定：`harness run --agent ops-copilot --role ops "计算 2+2"`；
 - 完整示例见 `examples/agents/`。
 
 ## 关键配置
@@ -180,6 +181,14 @@ curl -X POST http://localhost:8000/v1/sessions \
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
 
 ## HTTP & SSE
+
+发现已注册 Agent（只读；不含 system_prompt/metadata）：
+
+```bash
+curl http://localhost:8000/v1/agents
+curl http://localhost:8000/v1/agents/ops-copilot
+curl "http://localhost:8000/v1/agents/ops-copilot?version=1"
+```
 
 创建会话（可选白名单与角色）：
 
@@ -607,7 +616,7 @@ python scripts/load_test.py --base-url http://127.0.0.1:8000 \
 ```
 
 自动化回归包含：并发 run、worker 租约独占/过期回收/旧 worker fencing、provider 故障失败状态、
-run 级消息上下文、迁移重放。
+run 级消息上下文、AgentSpec 契约/发现/CLI、迁移重放。
 
 ## 测试
 
@@ -632,8 +641,10 @@ uv run ruff check src tests
   （例如 `openssl rand -hex 32`），并妥善轮换。
 - API 层支持 per-tenant DB API Key（推荐）和 legacy 全局 Key；DB Key 的租户/角色由密钥绑定。
   legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
-- AgentSpec 目前是进程内 registry + entry point：没有 Agent 目录 API、数据库存储或租户级
-  allowlist；新增/升级业务包需要重启进程。`agent_version` 省略时按最后注册版本，不做 semver 排序。
+- AgentSpec 目前是进程内 registry + entry point：只有只读发现 API（`GET /v1/agents`），
+  没有写接口、数据库目录或租户级 allowlist；新增/升级业务包需要重启进程。
+  `agent_version` 省略时按最后注册版本，不做 semver 排序。
+- `/v1/agents` 是进程级全局视图，尚未按租户过滤；需要多租户 Agent 目录时再补 allowlist。
 - Session 快照存 JSONB（含 prompt/tools/model/limits），API 只返回 `agent_id`/`agent_version`/
   `agent_spec_hash`，不返回完整快照；`AgentSpec.metadata` 未加密，不要放密钥。
 - 绑定 AgentSpec 的会话拒绝 run 级 `model`/`temperature` 覆盖；要调整请发布新 spec 版本。

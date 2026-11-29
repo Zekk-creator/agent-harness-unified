@@ -14,8 +14,10 @@ from rich.table import Table
 
 from agent_harness.config import load_settings
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
+from agent_harness.core.errors import HarnessError
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
+from agent_harness.core.spec import resolve_agent_spec
 from agent_harness.rls import setup_rls_role
 from agent_harness.core.types import ApiKey, Session, TenantQuota, utc_now
 from agent_harness.server.app import create_app
@@ -345,21 +347,57 @@ def rotate_vault_key_command(
 
 @cli.command()
 @click.argument("prompt")
-@click.option("--model", default=None, help="Override model name.")
+@click.option("--agent", "agent_id", default=None, help="Bind a registered AgentSpec id.")
+@click.option("--agent-version", default=None, help="AgentSpec version (default: latest).")
+@click.option(
+    "--role",
+    "roles",
+    multiple=True,
+    help="Role for AgentSpec required_roles checks (repeatable; default: user).",
+)
+@click.option("--model", default=None, help="Override model name (legacy sessions only).")
 @click.option("--json-output", is_flag=True, default=False, help="Print raw JSON run state.")
-def run(prompt: str, model: str | None, json_output: bool) -> None:
+def run(
+    prompt: str,
+    agent_id: str | None,
+    agent_version: str | None,
+    roles: tuple[str, ...],
+    model: str | None,
+    json_output: bool,
+) -> None:
     """Execute a single prompt against the configured harness runtime."""
+    if agent_version and not agent_id:
+        raise click.UsageError("--agent-version requires --agent")
+    if agent_id and model:
+        raise click.UsageError("--model cannot be combined with --agent")
+
     settings = load_settings()
 
     async def _exec() -> dict:
         container = build_container(settings)
         await container.startup()
         try:
-            session = await container.storage.create_session(Session(title="CLI Session"))
+            session = Session(title="CLI Session")
+            if agent_id:
+                try:
+                    spec = container.agent_registry.get(agent_id, agent_version)
+                    resolved = resolve_agent_spec(
+                        spec,
+                        tool_registry=container.tool_registry,
+                        session_roles=roles or ("user",),
+                    )
+                except HarnessError as exc:
+                    raise click.ClickException(exc.message) from exc
+                session = Session(
+                    title=spec.description or spec.agent_id,
+                    user_roles=tuple(roles) or ("user",),
+                    **resolved.session_fields(),
+                )
+            session = await container.storage.create_session(session)
             state = await container.runtime.run_and_return(
                 session_id=session.session_id,
                 user_input=prompt,
-                model=model,
+                model=None if agent_id else model,
             )
             return state.to_dict()
         finally:

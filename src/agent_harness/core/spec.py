@@ -194,6 +194,20 @@ class AgentSpec:
             "metadata": dict(self.metadata),
         }
 
+    def public_dict(self) -> dict[str, Any]:
+        """Discovery view: no prompt/metadata, safe to return to callers."""
+        return {
+            "agent_id": self.agent_id,
+            "version": self.version,
+            "description": self.description,
+            "model": self.model,
+            "temperature": self.temperature,
+            "tools": list(self.tools),
+            "required_roles": list(self.required_roles),
+            "limits": self.limits.to_dict(),
+            "fingerprint": self.fingerprint,
+        }
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "AgentSpec":
         if not isinstance(data, Mapping):
@@ -244,6 +258,17 @@ class ResolvedAgent:
             _canonical_json(self.snapshot()).encode("utf-8")
         ).hexdigest()
 
+    def session_fields(self) -> dict[str, Any]:
+        """Fields to pin onto a Session at creation time."""
+        return {
+            "system_prompt": self.system_prompt,
+            "allowed_tools": list(self.allowed_tools),
+            "agent_id": self.spec.agent_id,
+            "agent_version": self.spec.version,
+            "agent_spec": self.snapshot(),
+            "agent_spec_hash": self.snapshot_hash,
+        }
+
 
 class AgentSpecRegistry:
     """In-process registry keyed by (agent_id, version).
@@ -288,6 +313,12 @@ class AgentSpecRegistry:
 
     def latest_version(self, agent_id: str) -> str | None:
         return self._latest.get(agent_id)
+
+    def versions(self, agent_id: str) -> list[AgentSpec]:
+        """All registered versions for an agent, in registration order."""
+        return [
+            spec for (spec_id, _), spec in self._specs.items() if spec_id == agent_id
+        ]
 
     def list_specs(self) -> list[AgentSpec]:
         return list(self._specs.values())

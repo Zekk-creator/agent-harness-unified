@@ -45,6 +45,15 @@ class ReadArtifactArgs(BaseModel):
     limit: int = Field(default=2000, ge=100, le=3000, description="单次读取字符上限")
 
 
+class ScratchpadSetArgs(BaseModel):
+    key: str = Field(..., min_length=1, max_length=200, description="笔记 key")
+    value: str = Field(..., max_length=10_000, description="笔记内容")
+
+
+class ScratchpadGetArgs(BaseModel):
+    key: str = Field(..., min_length=1, max_length=200, description="笔记 key")
+
+
 def create_artifact_tool(storage: StorageBackend) -> ToolSpec:
     """内置系统工具：按会话隔离地分页读取被卸载的超长工具输出。"""
 
@@ -76,7 +85,9 @@ def create_artifact_tool(storage: StorageBackend) -> ToolSpec:
 
 def create_default_tools() -> list[ToolSpec]:
     """Return a clean set of built-in tools ready for registration."""
-    scratchpad: dict[str, str] = {}
+    # tenant/session/user scoped, so a process-global scratchpad cannot leak
+    # notes between sessions or tenants.
+    scratchpad: dict[tuple[str, str, str, str], str] = {}
 
     @tool(
         name="calculator",
@@ -96,22 +107,35 @@ def create_default_tools() -> list[ToolSpec]:
     def utc_clock() -> dict[str, str]:
         return {"utc_now": datetime.now(timezone.utc).isoformat()}
 
+    def _scope(ctx: ToolContext | None, key: str) -> tuple[str, str, str, str]:
+        tenant = ctx.tenant_id if ctx is not None else ""
+        session = ctx.session_id if ctx is not None else ""
+        user = ctx.user_id if ctx is not None else ""
+        return tenant, session, user, key
+
     @tool(
         name="scratchpad_set",
-        description="Store a key-value note in the runtime scratchpad.",
+        description="Store a key-value note scoped to the current tenant/session/user.",
+        args_schema=ScratchpadSetArgs,
         risk_level=RiskLevel.LOW,
     )
-    def scratchpad_set(key: str, value: str) -> dict[str, str]:
-        scratchpad[key] = value
-        return {"status": "saved", "key": key}
+    def scratchpad_set(args: ScratchpadSetArgs, ctx: ToolContext | None) -> dict[str, str]:
+        scratchpad[_scope(ctx, args.key)] = args.value
+        return {"status": "saved", "key": args.key}
 
     @tool(
         name="scratchpad_get",
-        description="Retrieve a stored note from the runtime scratchpad by key.",
+        description="Retrieve a stored note scoped to the current tenant/session/user.",
+        args_schema=ScratchpadGetArgs,
         risk_level=RiskLevel.LOW,
     )
-    def scratchpad_get(key: str) -> dict[str, Any]:
-        return {"key": key, "found": key in scratchpad, "value": scratchpad.get(key)}
+    def scratchpad_get(args: ScratchpadGetArgs, ctx: ToolContext | None) -> dict[str, Any]:
+        scoped_key = _scope(ctx, args.key)
+        return {
+            "key": args.key,
+            "found": scoped_key in scratchpad,
+            "value": scratchpad.get(scoped_key),
+        }
 
     @tool(
         name="execute_admin_action",

@@ -56,6 +56,19 @@ async def setup_rls_role(
             f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA '
             f'"{schema_name}" TO "{role_name}"'
         )
+        # The DB-backed AgentSpec catalog is a global platform table without RLS.
+        # The runtime only reads it; writes must go through the admin API/CLI with
+        # a platform admin credential. Do not let a compromised app connection
+        # rewrite prompts/tools for every tenant.
+        catalog_table = await conn.fetchval(
+            "SELECT to_regclass($1)",
+            f'"{schema_name}".harness_agent_specs',
+        )
+        if catalog_table is not None:
+            await conn.execute(
+                f'REVOKE INSERT, UPDATE, DELETE ON TABLE '
+                f'"{schema_name}".harness_agent_specs FROM "{role_name}"'
+            )
         await conn.execute(
             f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema_name}" '
             f'TO "{role_name}"'

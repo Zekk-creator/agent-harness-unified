@@ -133,6 +133,9 @@ class HarnessSettings:
     port: int = 8000
     api_key: str = ""
     auth_required: bool = False
+    # Global AgentSpec catalog is platform-level, not tenant-level: only this
+    # role (or the deployment-wide legacy API key) may publish/disable agents.
+    platform_admin_role: str = "platform-admin"
     worker_enabled: bool = True
     worker_poll_interval: float = 0.5
     worker_lease_seconds: int = 300
@@ -166,6 +169,10 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         port=_env_int("HARNESS_PORT", 8000),
         api_key=os.getenv("HARNESS_API_KEY", ""),
         auth_required=_env_bool("HARNESS_AUTH_REQUIRED", False),
+        platform_admin_role=os.getenv(
+            "HARNESS_PLATFORM_ADMIN_ROLE", "platform-admin"
+        ).strip()
+        or "platform-admin",
         worker_enabled=_env_bool("HARNESS_WORKER_ENABLED", True),
         worker_poll_interval=_env_float("HARNESS_WORKER_POLL_INTERVAL", 0.5),
         worker_lease_seconds=_env_int("HARNESS_WORKER_LEASE_SECONDS", 300),

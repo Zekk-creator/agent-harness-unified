@@ -207,7 +207,9 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/disable
 curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 ```
 
-- 有认证配置时管理接口要求 `admin` 角色；开发模式（未配置认证）直接允许；
+- 有认证配置时管理接口要求平台级 `platform-admin` 角色（`HARNESS_PLATFORM_ADMIN_ROLE`）；
+  租户级 DB API Key 的 `admin` 角色不能修改全局目录；legacy 部署级 `HARNESS_API_KEY` 的 admin 角色仍可用；
+  开发模式（未配置认证）直接允许；
 - 停用只影响新会话/发现；已创建会话继续使用固定快照；
 - 灰度按租户做：先用 `set-agent-policy` 把非试点租户固定到旧版本，再给试点租户授权新版本。
   无租户策略行的租户会取最新 active 版本，因此发布前应先固定存量租户。
@@ -226,6 +228,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_ENABLE_SUMMARY_COMPACTION` | true | 是否启用滚动摘要 |
 | `HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK` | true | 高危工具强制 HITL |
 | `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key） |
+| `HARNESS_PLATFORM_ADMIN_ROLE` | platform-admin | 全局 Agent 目录的平台管理角色；租户 admin Key 不继承 |
 | `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
 | `HARNESS_JWT_ENABLED` | false | 启用用户级 JWT/OIDC 验签 |
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
@@ -240,7 +243,7 @@ curl http://localhost:8000/v1/agents/ops-copilot
 curl "http://localhost:8000/v1/agents/ops-copilot?version=1"
 ```
 
-管理接口（发布/停用/启用，需 admin 角色）：
+管理接口（发布/停用/启用，需平台级 `platform-admin` 角色）：
 
 ```bash
 curl -X POST http://localhost:8000/v1/admin/agents \
@@ -720,8 +723,8 @@ uv run ruff check src tests
   该租户新会话会得到 404，需要先调整 allowlist。
 - `harness_agent_specs` 没有 RLS（平台目录），通过 admin API/CLI 控制写入；app 角色只需要
   SELECT，迁移后同样需要重跑 `rls-setup` 或补授权。`created_by` 仅记录发布者，没有完整变更历史。
-- 管理接口在未配置认证时开放（开发模式）；生产应开启 `HARNESS_AUTH_REQUIRED` 并给管理账号
-  `admin` 角色。
+- 管理接口在未配置认证时开放（开发模式）；生产应开启 `HARNESS_AUTH_REQUIRED` 并给平台管理账号
+  `platform-admin` 角色。租户级 Key 的 `admin` 只代表租户管理员，不允许写全局 `harness_agent_specs`。
 - 静态 entry point spec 不能通过管理 API 停用，只能改代码/移除 entry point；DB 目录存完整
   spec（含 prompt），依赖数据库访问控制保护。
 - 租户 allowlist 无策略行时 allow-all；首次设置后进入 allowlist 模式，未列出的 Agent 不可见。

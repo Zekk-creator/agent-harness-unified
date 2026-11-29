@@ -79,10 +79,26 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return getattr(request.state, "principal", None)
 
     def principal_is_admin(principal: dict[str, Any] | None) -> bool:
+        """Tenant/user admin role: may cross user boundaries inside one tenant."""
         return bool(
             principal
             and app_container.settings.jwt.admin_role in principal.get("roles", ())
         )
+
+    def principal_is_platform_admin(principal: dict[str, Any] | None) -> bool:
+        """Platform-level admin: may mutate the global AgentSpec catalog.
+
+        Tenant-scoped DB API keys must not inherit this power through the generic
+        ``admin`` role. The deployment-wide legacy key is already a platform
+        credential, so its admin role keeps working for backwards compatibility.
+        """
+        if principal is None:
+            return False
+        roles = principal.get("roles", ())
+        if principal.get("auth_type") == "legacy":
+            return app_container.settings.jwt.admin_role in roles
+        role = app_container.settings.platform_admin_role
+        return bool(role and role in roles)
 
     def principal_can_review(principal: dict[str, Any] | None) -> bool:
         if principal is None:
@@ -146,8 +162,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if not auth_enabled:
             return
         principal = request_principal(request)
-        if principal is None or not principal_is_admin(principal):
-            raise HTTPException(status_code=403, detail="admin role required")
+        if principal is None or not principal_is_platform_admin(principal):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"platform admin role '{settings.platform_admin_role}' required"
+                ),
+            )
 
     async def tenant_agent_policy(tenant_id: str | None) -> TenantAgentPolicy:
         if not tenant_id:

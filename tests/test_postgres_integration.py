@@ -733,6 +733,10 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(released.lease_token)
 
     async def test_app_role_with_tenant_context(self) -> None:
+        await self.pool.execute(
+            "INSERT INTO harness_agent_specs (agent_id, version, spec) "
+            "VALUES ('global-catalog', '1', '{}'::jsonb)"
+        )
         role = f"harness_app_{uuid.uuid4().hex[:8]}"
         password = "test-password"
         await setup_rls_role(self.dsn, role, password, schema=self.schema)
@@ -756,6 +760,16 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         )
         app_storage = PostgresStorage(self.dsn, pool=self.pool, app_pool=app_pool)
         try:
+            async with app_pool.acquire() as conn:
+                self.assertEqual(
+                    await conn.fetchval("SELECT COUNT(*) FROM harness_agent_specs"),
+                    1,
+                )
+                with self.assertRaises(asyncpg.InsufficientPrivilegeError):
+                    await conn.execute(
+                        "UPDATE harness_agent_specs SET status = 'disabled' "
+                        "WHERE agent_id = 'global-catalog'"
+                    )
             with tenant_context("tenant-a"):
                 created = await app_storage.create_session(
                     Session(tenant_id="tenant-a", title="app-a")

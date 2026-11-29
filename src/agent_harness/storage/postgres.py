@@ -17,6 +17,7 @@ from agent_harness.core.errors import (
     ConflictError,
     HarnessError,
     NotFoundError,
+    TenantQuotaExceededError,
 )
 from agent_harness.core.spec import AgentSpec, StoredAgentSpec
 from agent_harness.core.tenant_context import current_tenant
@@ -933,15 +934,22 @@ class PostgresStorage(StorageBackend):
         vault: dict[str, Any] | None,
         *,
         single_active: bool = False,
+        tenant_concurrency_limit: int = 0,
     ) -> RunState:
         """Insert run + first user message (+ vault) atomically.
 
         A worker must never observe a PENDING run whose input message (or PII
-        vault) has not been committed yet.
+        vault) has not been committed yet. The tenant concurrency cap is
+        enforced in this same transaction so two concurrent submissions cannot
+        both observe a free slot.
         """
         run_meta = self._encode_run_meta(run)
         async with self._acquire() as conn:
             async with conn.transaction():
+                if tenant_concurrency_limit > 0:
+                    await self._admit_tenant_run(
+                        conn, run.session_id, tenant_concurrency_limit
+                    )
                 if single_active:
                     await conn.execute(
                         "SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -1016,6 +1024,48 @@ class PostgresStorage(StorageBackend):
                         utc_now(),
                     )
         return run
+
+    async def _admit_tenant_run(
+        self, conn: Any, session_id: str, limit: int
+    ) -> None:
+        """Reject a new run when its tenant is at the concurrency cap.
+
+        Must run inside the caller's transaction. The tenant-scoped advisory
+        lock serializes admission for that tenant until commit, so a concurrent
+        submission on another session waits and then counts the committed run
+        instead of the stale pre-lock value. It is acquired before the
+        per-session lock used below; keep that order in future callers to avoid
+        deadlocks. The lock lives in the two-key advisory space, separate from
+        the single-key session locks.
+        """
+        tenant_id = await conn.fetchval(
+            "SELECT tenant_id FROM harness_sessions WHERE session_id = $1",
+            session_id,
+        )
+        if tenant_id is None:
+            # Missing session (or a row hidden by RLS): the insert below fails
+            # on the session foreign key, preserving the previous behavior.
+            return
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('harness.tenant_quota'), hashtext($1))",
+            tenant_id,
+        )
+        active = await conn.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM harness_runs r
+            JOIN harness_sessions s ON s.session_id = r.session_id
+            WHERE s.tenant_id = $1
+              AND r.status IN ('pending', 'running', 'waiting_approval')
+            """,
+            tenant_id,
+        )
+        if int(active) >= limit:
+            raise TenantQuotaExceededError(
+                "tenant concurrent run quota exceeded",
+                code="TENANT_CONCURRENCY_EXCEEDED",
+                details={"limit": limit, "active": int(active)},
+            )
 
     async def _insert_run(self, conn: Any, run: RunState, run_meta: dict[str, Any]) -> None:
         await conn.execute(

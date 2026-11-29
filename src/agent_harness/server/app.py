@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from dataclasses import replace
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -330,24 +330,25 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             },
         )
 
-    async def enforce_run_quota(tenant_id: str) -> None:
+    async def enforce_run_quota(tenant_id: str) -> int:
+        """Fast-path quota check; returns the tenant concurrency cap.
+
+        并发上限只在这里做"尽早失败"的预检查，真正的准入判断由存储层在创建
+        Run 的同一事务里再做一次，两个并发提交才不会同时通过。返回值 0 表示
+        该租户没有并发上限。拒绝指标由提交入口统一记录，因为同一类错误可能
+        来自预检查，也可能来自事务内的权威判断。
+        """
         quota = await app_container.storage.get_tenant_quota(tenant_id)
         if quota is None:
-            return
-        if quota.max_concurrent_runs > 0:
+            return 0
+        limit = quota.max_concurrent_runs if quota.max_concurrent_runs > 0 else 0
+        if limit:
             active = await app_container.storage.count_active_runs(tenant_id)
-            if active >= quota.max_concurrent_runs:
-                METRICS.inc(
-                    "harness_quota_rejections_total",
-                    {"reason": "concurrency", "tenant": tenant_id},
-                )
+            if active >= limit:
                 raise TenantQuotaExceededError(
                     "tenant concurrent run quota exceeded",
                     code="TENANT_CONCURRENCY_EXCEEDED",
-                    details={
-                        "limit": quota.max_concurrent_runs,
-                        "active": active,
-                    },
+                    details={"limit": limit, "active": active},
                 )
         if quota.max_tokens_per_day > 0:
             usage = await app_container.storage.get_tenant_usage(
@@ -366,6 +367,18 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         "used": usage.tokens_used,
                     },
                 )
+        return limit
+
+    def note_quota_rejection(exc: BaseException, tenant_id: str) -> None:
+        """Count a rejected submission once, whichever check rejected it."""
+        if (
+            isinstance(exc, TenantQuotaExceededError)
+            and exc.code == "TENANT_CONCURRENCY_EXCEEDED"
+        ):
+            METRICS.inc(
+                "harness_quota_rejections_total",
+                {"reason": "concurrency", "tenant": tenant_id},
+            )
 
     def run_request_hash(req: CreateRunRequest) -> str:
         payload = {
@@ -1201,11 +1214,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return rendered.to_dict()
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
-            await enforce_run_quota(session.tenant_id)
-        except Exception:
-            await cleanup_unused_idempotency(request, session, reserved_run_id)
-            raise
-        try:
+            limit = await enforce_run_quota(session.tenant_id)
             run_state = await app_container.runtime.enqueue_run(
                 session_id=req.session_id,
                 user_input=req.input,
@@ -1215,8 +1224,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 run_id=reserved_run_id,
                 roles=effective_roles,
                 requester_subject=principal_subject(request_principal(request)),
+                tenant_concurrency_limit=limit,
             )
-        except Exception:
+        except Exception as exc:
+            note_quota_rejection(exc, session.tenant_id)
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
         rendered = await app_container.runtime.render_run_state(run_state)
@@ -1246,11 +1257,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return rendered.to_dict()
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
-            await enforce_run_quota(session.tenant_id)
-        except Exception:
-            await cleanup_unused_idempotency(request, session, reserved_run_id)
-            raise
-        try:
+            limit = await enforce_run_quota(session.tenant_id)
             run_state = await app_container.runtime.run_and_return(
                 session_id=req.session_id,
                 user_input=req.input,
@@ -1260,8 +1267,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 run_id=reserved_run_id,
                 roles=effective_roles,
                 requester_subject=principal_subject(request_principal(request)),
+                tenant_concurrency_limit=limit,
             )
-        except Exception:
+        except Exception as exc:
+            note_quota_rejection(exc, session.tenant_id)
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
         return run_state.to_dict()
@@ -1292,25 +1301,33 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
-            await enforce_run_quota(session.tenant_id)
-        except Exception:
+            limit = await enforce_run_quota(session.tenant_id)
+            # 准入必须在发送响应头之前完成：配额和 Session 串行的拒绝要作为
+            # 正常的 HTTP 错误返回，而不是 200 之后断流。
+            started = await app_container.runtime.start_run(
+                session_id=req.session_id,
+                user_input=req.input,
+                model=req.model,
+                temperature=req.temperature,
+                metadata=req.metadata,
+                run_id=reserved_run_id,
+                roles=effective_roles,
+                requester_subject=principal_subject(request_principal(request)),
+                tenant_concurrency_limit=limit,
+            )
+        except Exception as exc:
+            note_quota_rejection(exc, session.tenant_id)
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
 
         async def event_generator() -> AsyncIterator[str]:
             with tenant_context(session.tenant_id):
                 try:
-                    async for event in app_container.runtime.stream_run(
-                        session_id=req.session_id,
-                        user_input=req.input,
-                        model=req.model,
-                        temperature=req.temperature,
-                        metadata=req.metadata,
-                        run_id=reserved_run_id,
-                        roles=effective_roles,
-                        requester_subject=principal_subject(request_principal(request)),
-                    ):
-                        yield event.to_sse()
+                    async with aclosing(
+                        app_container.runtime.stream_started_run(started)
+                    ) as events:
+                        async for event in events:
+                            yield event.to_sse()
                 finally:
                     await cleanup_unused_idempotency(
                         request, session, reserved_run_id

@@ -115,13 +115,23 @@ class FailOnceCreateStorage(InMemoryStorage):
         self.fail_create = True
 
     async def create_run_with_input(
-        self, run: RunState, message, vault, *, single_active: bool = False
+        self,
+        run: RunState,
+        message,
+        vault,
+        *,
+        single_active: bool = False,
+        tenant_concurrency_limit: int = 0,
     ):
         if self.fail_create:
             self.fail_create = False
             raise RuntimeError("db down once")
         return await super().create_run_with_input(
-            run, message, vault, single_active=single_active
+            run,
+            message,
+            vault,
+            single_active=single_active,
+            tenant_concurrency_limit=tenant_concurrency_limit,
         )
 
 

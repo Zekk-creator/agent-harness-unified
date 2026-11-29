@@ -9,7 +9,7 @@ import logging
 import time
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from agent_harness.core.api_keys import hash_api_key
@@ -940,7 +940,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         request: Request,
         tenant_id: str | None = None,
         user_id: str | None = None,
-        limit: int = 50,
+        limit: int = Query(50, ge=1, le=200),
     ) -> dict[str, Any]:
         principal = request_principal(request)
         if (

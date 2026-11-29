@@ -19,11 +19,19 @@ from agent_harness.tools.base import ToolContext, ToolSpec
 class ToolRegistry:
     """Central registry for tools exposed to an AgentRuntime."""
 
+    _RESERVED_SYSTEM_NAMES = {"read_artifact"}
+
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
         self._system_tools: set[str] = set()
 
     def register(self, spec: ToolSpec) -> None:
+        if spec.name in self._RESERVED_SYSTEM_NAMES:
+            raise ValueError(
+                f"tool name '{spec.name}' is reserved for a system tool"
+            )
+        if spec.name in self._tools:
+            raise ValueError(f"tool '{spec.name}' is already registered")
         self._tools[spec.name] = spec
 
     def register_system(self, spec: ToolSpec) -> None:

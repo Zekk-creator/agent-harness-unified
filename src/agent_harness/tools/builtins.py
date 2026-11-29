@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import operator
 from datetime import datetime, timezone
 from typing import Any
@@ -27,13 +28,24 @@ _ALLOWED_UNARYOPS: dict[type[ast.unaryop], Any] = {
 }
 
 
+_MAX_EXPRESSION_LENGTH = 200
+_MAX_EXPONENT = 100
+
+
 def _safe_eval_math(node: ast.AST) -> float:
     if isinstance(node, ast.Expression):
         return _safe_eval_math(node.body)
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
         return float(node.value)
     if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
-        return float(_ALLOWED_BINOPS[type(node.op)](_safe_eval_math(node.left), _safe_eval_math(node.right)))
+        left = _safe_eval_math(node.left)
+        right = _safe_eval_math(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
+            raise ValueError("Exponent is too large")
+        result = float(_ALLOWED_BINOPS[type(node.op)](left, right))
+        if not math.isfinite(result):
+            raise ValueError("Arithmetic result is not finite")
+        return result
     if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
         return float(_ALLOWED_UNARYOPS[type(node.op)](_safe_eval_math(node.operand)))
     raise ValueError("Unsupported arithmetic expression")
@@ -95,6 +107,8 @@ def create_default_tools() -> list[ToolSpec]:
         risk_level=RiskLevel.LOW,
     )
     def calculator(expression: str) -> dict[str, Any]:
+        if len(expression) > _MAX_EXPRESSION_LENGTH:
+            raise ValueError("Expression is too long")
         tree = ast.parse(expression, mode="eval")
         value = _safe_eval_math(tree)
         return {"expression": expression, "result": value}

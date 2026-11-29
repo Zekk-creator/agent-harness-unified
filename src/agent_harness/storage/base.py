@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime
 from typing import Any
 
+from agent_harness.core.spec import StoredAgentSpec
 from agent_harness.core.types import (
     ApiKey,
     IdempotencyRecord,
@@ -224,6 +225,20 @@ class StorageBackend(ABC):
     async def delete_tenant_agent_grants(
         self, tenant_id: str, agent_id: str | None = None
     ) -> int: ...
+
+    # --- DB-backed AgentSpec catalog (global; admin/CLI managed) ---
+    @abstractmethod
+    async def list_agent_specs(
+        self, include_disabled: bool = False
+    ) -> list[StoredAgentSpec]: ...
+
+    @abstractmethod
+    async def create_agent_spec(self, record: StoredAgentSpec) -> StoredAgentSpec: ...
+
+    @abstractmethod
+    async def set_agent_spec_status(
+        self, agent_id: str, version: str, status: str
+    ) -> StoredAgentSpec | None: ...
 
     @abstractmethod
     async def increment_rate_limit(

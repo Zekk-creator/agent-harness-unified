@@ -39,3 +39,7 @@ class ResumeRunRequest(BaseModel):
     reviewer: str = "operator"
     comment: str = ""
     temperature: Optional[float] = None
+
+
+class PublishAgentRequest(BaseModel):
+    spec: Dict[str, Any]

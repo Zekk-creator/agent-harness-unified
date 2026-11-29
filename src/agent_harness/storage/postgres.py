@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from agent_harness.core.errors import (
+    AgentSpecError,
     ApprovalExpiredError,
     ConcurrencyConflictError,
     ConflictError,
     HarnessError,
     NotFoundError,
 )
+from agent_harness.core.spec import AgentSpec, StoredAgentSpec
 from agent_harness.core.tenant_context import current_tenant
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -40,6 +43,8 @@ from agent_harness.core.types import (
     utc_now,
 )
 from agent_harness.storage.base import StorageBackend
+
+logger = logging.getLogger("agent_harness.storage.postgres")
 
 
 def _decode_jsonb(value: Any, default: Any) -> Any:
@@ -1036,6 +1041,73 @@ class PostgresStorage(StorageBackend):
             )
         return len(rows)
 
+    async def list_agent_specs(
+        self, include_disabled: bool = False
+    ) -> list[StoredAgentSpec]:
+        status_clause = "" if include_disabled else "WHERE status = 'active'"
+        async with self._acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT agent_id, version, spec, status, created_at, updated_at, created_by
+                FROM harness_agent_specs
+                {status_clause}
+                ORDER BY created_at, agent_id, version
+                """
+            )
+        records: list[StoredAgentSpec] = []
+        for row in rows:
+            try:
+                records.append(self._row_to_agent_spec(row))
+            except AgentSpecError:
+                logger.exception(
+                    "skipping invalid DB AgentSpec %s@%s",
+                    row["agent_id"],
+                    row["version"],
+                )
+        return records
+
+    async def create_agent_spec(self, record: StoredAgentSpec) -> StoredAgentSpec:
+        async with self._admin_acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO harness_agent_specs (
+                    agent_id, version, spec, status, created_at, updated_at, created_by
+                )
+                VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
+                ON CONFLICT (agent_id, version) DO NOTHING
+                RETURNING agent_id, version, spec, status, created_at, updated_at, created_by
+                """,
+                record.spec.agent_id,
+                record.spec.version,
+                json.dumps(record.spec.to_dict(), ensure_ascii=False),
+                record.status,
+                record.created_at,
+                record.updated_at,
+                record.created_by,
+            )
+        if row is None:
+            raise ConflictError(
+                f"AgentSpec '{record.spec.agent_id}@{record.spec.version}' already exists"
+            )
+        return self._row_to_agent_spec(row)
+
+    async def set_agent_spec_status(
+        self, agent_id: str, version: str, status: str
+    ) -> StoredAgentSpec | None:
+        async with self._admin_acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE harness_agent_specs
+                SET status = $3, updated_at = NOW()
+                WHERE agent_id = $1 AND version = $2
+                RETURNING agent_id, version, spec, status, created_at, updated_at, created_by
+                """,
+                agent_id,
+                version,
+                status,
+            )
+        return self._row_to_agent_spec(row) if row is not None else None
+
     async def increment_rate_limit(
         self, tenant_id: str, window_start: datetime
     ) -> int:
@@ -1617,6 +1689,16 @@ class PostgresStorage(StorageBackend):
             enabled=bool(row["enabled"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_agent_spec(row: Any) -> StoredAgentSpec:
+        return StoredAgentSpec(
+            spec=AgentSpec.from_dict(_decode_jsonb(row["spec"], {})),
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            created_by=row["created_by"],
         )
 
     @staticmethod

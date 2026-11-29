@@ -32,6 +32,7 @@ from agent_harness.core.types import (
     new_id,
     utc_now,
 )
+from agent_harness.core.spec import StoredAgentSpec
 from agent_harness.storage.base import StorageBackend
 
 
@@ -51,6 +52,7 @@ class InMemoryStorage(StorageBackend):
         self._api_keys: dict[str, ApiKey] = {}
         self._tenant_quotas: dict[str, TenantQuota] = {}
         self._tenant_agents: dict[tuple[str, str], TenantAgentGrant] = {}
+        self._agent_specs: dict[tuple[str, str], StoredAgentSpec] = {}
         self._tenant_usage: dict[tuple[str, date], TenantUsage] = {}
         self._rate_windows: dict[tuple[str, datetime], int] = {}
         self._idempotency: dict[tuple[str, str, str], IdempotencyRecord] = {}
@@ -526,6 +528,49 @@ class InMemoryStorage(StorageBackend):
             for key in victims:
                 self._tenant_agents.pop(key, None)
             return len(victims)
+
+    async def list_agent_specs(
+        self, include_disabled: bool = False
+    ) -> list[StoredAgentSpec]:
+        async with self._lock:
+            records = [
+                copy.deepcopy(record)
+                for record in self._agent_specs.values()
+                if include_disabled or record.status == "active"
+            ]
+        return sorted(
+            records,
+            key=lambda item: (item.created_at, item.spec.agent_id, item.spec.version),
+        )
+
+    async def create_agent_spec(self, record: StoredAgentSpec) -> StoredAgentSpec:
+        async with self._lock:
+            key = (record.spec.agent_id, record.spec.version)
+            if key in self._agent_specs:
+                raise ConflictError(
+                    f"AgentSpec '{record.spec.agent_id}@{record.spec.version}' already exists"
+                )
+            stored = copy.deepcopy(record)
+            self._agent_specs[key] = stored
+            return copy.deepcopy(stored)
+
+    async def set_agent_spec_status(
+        self, agent_id: str, version: str, status: str
+    ) -> StoredAgentSpec | None:
+        async with self._lock:
+            key = (agent_id, version)
+            record = self._agent_specs.get(key)
+            if record is None:
+                return None
+            updated = StoredAgentSpec(
+                spec=record.spec,
+                status=status,
+                created_at=record.created_at,
+                updated_at=utc_now(),
+                created_by=record.created_by,
+            )
+            self._agent_specs[key] = updated
+            return copy.deepcopy(updated)
 
     async def increment_rate_limit(
         self, tenant_id: str, window_start: datetime

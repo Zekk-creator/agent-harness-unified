@@ -7,6 +7,7 @@ from typing import Any
 
 from agent_harness.config import HarnessSettings, load_settings
 from agent_harness.core.engine import AgentRuntime
+from agent_harness.core.catalog import AgentSpecCatalog
 from agent_harness.core.worker import RunWorker
 from agent_harness.core.maintenance import MaintenanceService
 from agent_harness.core.notifications import WebhookNotifier
@@ -36,6 +37,7 @@ class HarnessContainer:
     provider: ModelProvider
     tool_registry: ToolRegistry
     agent_registry: AgentSpecRegistry
+    agent_catalog: AgentSpecCatalog
     runtime: AgentRuntime
     worker: RunWorker | None = None
     maintenance: MaintenanceService | None = None
@@ -130,6 +132,7 @@ def build_container(
     if agent_registry is None:
         agent_registry = AgentSpecRegistry()
         agent_registry.register_many(load_agent_specs())
+    agent_catalog = AgentSpecCatalog(agent_registry, storage)
 
     middlewares: list[Middleware] = [PolicyGuardrailMiddleware(), AuditLogMiddleware()]
     if cfg.runtime.enable_pii_redaction:
@@ -163,6 +166,7 @@ def build_container(
         provider=provider,
         tool_registry=tool_registry,
         agent_registry=agent_registry,
+        agent_catalog=agent_catalog,
         runtime=runtime,
         otel_provider=otel_provider,
         otel_tracer=otel_tracer,

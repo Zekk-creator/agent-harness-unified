@@ -6,7 +6,7 @@
 ## 核心能力
 
 - **AgentSpec 契约**：业务提交不可变、版本化 `AgentSpec`（prompt/tools/model/roles/预算），
-  底座校验、解析并在 Session 固定快照；支持租户级 allowlist 与会话快照审计；
+  底座校验、解析并在 Session 固定快照；支持 entry point + DB 目录、租户级 allowlist 与会话快照审计；
   未绑定 AgentSpec 的会话保持旧的 inline 配置。
 - **执行模型**：Session（会话）+ Run（单次任务）分离；ReAct 循环，支持 SSE 流式输出与断点恢复。
 - **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
@@ -61,13 +61,14 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–017（015 租约 fencing，016 Session 快照，017 租户 Agent 白名单）
+├── migrations/                  # 001–018（015 租约 fencing，016 快照，017 租户白名单，018 DB Agent 目录）
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
 │   ├── core/
 │   │   ├── engine.py            # AgentRuntime：ReAct、预算、HITL、摘要、卸载
 │   │   ├── spec.py              # AgentSpec / Registry / Resolver / 快照
+│   │   ├── catalog.py           # 静态 entry point + DB Agent 目录合并
 │   │   ├── types.py             # Session / RunState / Message / Approval / TraceSpan
 │   │   ├── context.py           # 窗口裁剪 + 原子组 + 摘要触发
 │   │   ├── pii.py               # PIIVault / PIISanitizer
@@ -79,7 +80,7 @@ agent-harness-unified/
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
 ├── examples/agents/             # AgentSpec entry point 示例
-└── tests/                       # 138 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
+└── tests/                       # 146 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
 ```
 
 ## 快速开始
@@ -189,6 +190,28 @@ curl http://localhost:8000/v1/sessions/{session_id}/agent
 返回该会话固定的 `agent_id`/`agent_version`/`agent_spec_hash` 及完整 `spec`/`resolved`
 快照；legacy 会话返回 `{"agent": null}`。访问权限复用 session 的租户/用户校验。
 
+### DB 目录与发布
+
+AgentSpec 可以来自 entry point（静态）或 DB（`harness_agent_specs`），运行时合并两层：
+静态优先，DB 只提供 active 版本；非法 DB 行会跳过并记日志，不会拖垮整个 catalog。
+
+```bash
+# 发布（immutable：同 agent_id+version 已存在返回 409）
+curl -X POST http://localhost:8000/v1/admin/agents \
+  -H "Content-Type: application/json" \
+  -d '{"spec": {"agent_id":"ops-copilot","version":"2","system_prompt":"...","tools":["calculator"]}}'
+
+# 管理视图（含 disabled）与停用/启用
+curl http://localhost:8000/v1/admin/agents
+curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/disable
+curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
+```
+
+- 有认证配置时管理接口要求 `admin` 角色；开发模式（未配置认证）直接允许；
+- 停用只影响新会话/发现；已创建会话继续使用固定快照；
+- 灰度按租户做：先用 `set-agent-policy` 把非试点租户固定到旧版本，再给试点租户授权新版本。
+  无租户策略行的租户会取最新 active 版本，因此发布前应先固定存量租户。
+
 ## 关键配置
 
 | 变量 | 默认值 | 作用 |
@@ -215,6 +238,16 @@ curl http://localhost:8000/v1/sessions/{session_id}/agent
 curl http://localhost:8000/v1/agents
 curl http://localhost:8000/v1/agents/ops-copilot
 curl "http://localhost:8000/v1/agents/ops-copilot?version=1"
+```
+
+管理接口（发布/停用/启用，需 admin 角色）：
+
+```bash
+curl -X POST http://localhost:8000/v1/admin/agents \
+  -H "Content-Type: application/json" \
+  -d '{"spec": {"agent_id":"ops-copilot","version":"2","system_prompt":"..."}}'
+curl http://localhost:8000/v1/admin/agents
+curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/disable
 ```
 
 查看某个会话固定的 Agent 快照：
@@ -651,7 +684,7 @@ python scripts/load_test.py --base-url http://127.0.0.1:8000 \
 ```
 
 自动化回归包含：并发 run、worker 租约独占/过期回收/旧 worker fencing、provider 故障失败状态、
-run 级消息上下文、AgentSpec 契约/发现/CLI、租户 Agent 白名单、快照审计、迁移重放。
+run 级消息上下文、AgentSpec 契约/发现/CLI、DB Agent 目录/管理 API、租户白名单、快照审计、迁移重放。
 
 ## 测试
 
@@ -668,7 +701,7 @@ uv run ruff check src tests
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
 `harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
-`harness_tenant_quotas`、`harness_tenant_usage`、`harness_tenant_agents`、
+`harness_tenant_quotas`、`harness_tenant_usage`、`harness_tenant_agents`、`harness_agent_specs`、
 `harness_rate_limit_windows`、`harness_idempotency_keys`。
 
 ## 已知边界
@@ -677,11 +710,24 @@ uv run ruff check src tests
   （例如 `openssl rand -hex 32`），并妥善轮换。
 - API 层支持 per-tenant DB API Key（推荐）和 legacy 全局 Key；DB Key 的租户/角色由密钥绑定。
   legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
-- AgentSpec 目前是进程内 registry + entry point：只有只读发现 API（`GET /v1/agents`），
-  没有写接口或数据库目录；租户 allowlist 通过 `harness set-agent-policy` 管理。
-  新增/升级业务包需要重启进程；`agent_version` 省略时按最后注册版本，不做 semver 排序。
+- AgentSpec 目录 = 静态 entry point + DB `harness_agent_specs`；静态层优先，DB 只加载 active。
+  DB 行非法会跳过并记日志；DB 不可用时回退静态层。新增/升级静态业务包需要重启进程。
+  `agent_version` 省略时按注册顺序取最后版本，不做 semver。
+- DB 目录是全局平台目录，不是租户私有；没有按比例灰度或 default-version 机制，
+  灰度依靠 `harness_tenant_agents` 的 per-tenant 版本固定。发布新版本前应先固定存量租户，
+  否则无策略租户会直接取最新 active 版本。
+- 停用版本只影响发现和新会话；已创建会话继续按固定快照运行。停用/删除被租户 pin 的版本后，
+  该租户新会话会得到 404，需要先调整 allowlist。
+- `harness_agent_specs` 没有 RLS（平台目录），通过 admin API/CLI 控制写入；app 角色只需要
+  SELECT，迁移后同样需要重跑 `rls-setup` 或补授权。`created_by` 仅记录发布者，没有完整变更历史。
+- 管理接口在未配置认证时开放（开发模式）；生产应开启 `HARNESS_AUTH_REQUIRED` 并给管理账号
+  `admin` 角色。
+- 静态 entry point spec 不能通过管理 API 停用，只能改代码/移除 entry point；DB 目录存完整
+  spec（含 prompt），依赖数据库访问控制保护。
 - 租户 allowlist 无策略行时 allow-all；首次设置后进入 allowlist 模式，未列出的 Agent 不可见。
-  发现接口和会话创建都会校验策略；owner/CLI 写入绕过 RLS，app 角色读取受策略约束。
+  owner/CLI 写入绕过 RLS，app 角色读取受策略约束。
+- allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
+  需要完全禁用 inline 会话时，应在网关/认证层另加控制。
 - allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
   需要完全禁用 inline 会话时，应在网关/认证层另加控制。
 - Session 快照存 JSONB（含 prompt/tools/model/limits）；`GET /v1/sessions/{id}` 只返回

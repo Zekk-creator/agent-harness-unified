@@ -59,6 +59,13 @@ async def check(dsn: str, migrations_dir: Path) -> None:
         }
         if "agent_spec" not in session_columns:
             raise RuntimeError("016_agent_spec_sessions.sql did not add agent_spec")
+        catalog_table = await conn.fetchval(
+            "SELECT to_regclass($1)", f"{schema}.harness_agent_specs"
+        )
+        if catalog_table is None:
+            raise RuntimeError(
+                "018_agent_spec_catalog.sql did not create harness_agent_specs"
+            )
         policies = await conn.fetchval(
             "SELECT COUNT(*) FROM pg_policies WHERE schemaname = $1", schema
         )

@@ -16,6 +16,7 @@ from agent_harness.core.auth import JWTVerificationError, JWTVerifier
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.tenant_context import tenant_context
 from agent_harness.core.errors import (
+    AgentSpecConflictError,
     AgentSpecError,
     AgentSpecNotFoundError,
     AgentSpecRoleDeniedError,
@@ -23,13 +24,19 @@ from agent_harness.core.errors import (
     ApprovalExpiredError,
     ApprovalSelfReviewError,
     ConcurrencyConflictError,
+    ConflictError,
     GuardrailViolationError,
     HarnessError,
     NotFoundError,
     TenantQuotaExceededError,
     TenantRateLimitError,
 )
-from agent_harness.core.spec import TenantAgentPolicy, resolve_agent_spec
+from agent_harness.core.spec import (
+    AgentSpec,
+    StoredAgentSpec,
+    TenantAgentPolicy,
+    resolve_agent_spec,
+)
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalStatus,
@@ -46,6 +53,7 @@ from agent_harness.server.schemas import (
     CreateRunRequest,
     CreateSessionRequest,
     DecideApprovalRequest,
+    PublishAgentRequest,
     ResumeRunRequest,
 )
 
@@ -104,6 +112,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if principal:
             return str(principal["tenant_id"])
         return request.headers.get("X-Tenant-Id")
+
+    def require_agent_admin(request: Request) -> None:
+        """Admin publish/disable endpoints; dev mode (no auth configured) is open."""
+        settings = app_container.settings
+        auth_enabled = (
+            settings.auth_required
+            or bool(settings.api_key)
+            or jwt_verifier is not None
+        )
+        if not auth_enabled:
+            return
+        principal = request_principal(request)
+        if principal is None or not principal_is_admin(principal):
+            raise HTTPException(status_code=403, detail="admin role required")
 
     async def tenant_agent_policy(tenant_id: str | None) -> TenantAgentPolicy:
         if not tenant_id:
@@ -561,6 +583,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             status_code = 404
         elif isinstance(exc, (AgentSpecRoleDeniedError, AgentSpecTenantDeniedError)):
             status_code = 403
+        elif isinstance(exc, AgentSpecConflictError):
+            status_code = 409
         return JSONResponse(
             status_code=status_code,
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
@@ -612,7 +636,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     # --- Agents (discovery only; specs are registered via entry points) ---
     @app.get("/v1/agents")
     async def list_agents(request: Request) -> dict[str, Any]:
-        registry = app_container.agent_registry
+        registry = await app_container.agent_catalog.load()
         policy = await tenant_agent_policy(request_tenant(request))
         visible = [
             spec
@@ -636,7 +660,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def get_agent(
         agent_id: str, request: Request, version: str | None = None
     ) -> dict[str, Any]:
-        registry = app_container.agent_registry
+        registry = await app_container.agent_catalog.load()
         policy = await tenant_agent_policy(request_tenant(request))
         visible = [
             spec
@@ -669,6 +693,84 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 for spec in visible
             ],
         }
+
+    # --- Admin Agent catalog (DB-published specs) ---
+    @app.get("/v1/admin/agents")
+    async def admin_list_agents(request: Request) -> dict[str, Any]:
+        require_agent_admin(request)
+        static_specs = app_container.agent_registry.list_specs()
+        items = [
+            {**spec.public_dict(), "status": "active", "source": "static"}
+            for spec in static_specs
+        ]
+        static_keys = {(spec.agent_id, spec.version) for spec in static_specs}
+        records = await app_container.storage.list_agent_specs(include_disabled=True)
+        for record in records:
+            if (record.spec.agent_id, record.spec.version) in static_keys:
+                continue
+            items.append({**record.public_dict(), "source": "db"})
+        return {"agents": items}
+
+    @app.post("/v1/admin/agents", status_code=201)
+    async def publish_agent(
+        req: PublishAgentRequest, request: Request
+    ) -> dict[str, Any]:
+        require_agent_admin(request)
+        spec = AgentSpec.from_dict(req.spec)
+        if app_container.agent_registry.contains(spec.agent_id, spec.version):
+            raise AgentSpecConflictError(
+                f"AgentSpec '{spec.agent_id}@{spec.version}' is defined by a static "
+                "entry point",
+                details={
+                    "agent_id": spec.agent_id,
+                    "version": spec.version,
+                    "source": "static",
+                },
+            )
+        principal = request_principal(request)
+        created_by = "anonymous"
+        if principal is not None:
+            created_by = str(
+                principal.get("user_id")
+                or principal.get("key_id")
+                or principal.get("auth_type")
+                or "admin"
+            )
+        record = StoredAgentSpec(spec=spec, status="active", created_by=created_by)
+        try:
+            saved = await app_container.storage.create_agent_spec(record)
+        except ConflictError as exc:
+            raise AgentSpecConflictError(
+                str(exc),
+                details={"agent_id": spec.agent_id, "version": spec.version},
+            ) from exc
+        return {"agent": {**saved.public_dict(), "source": "db"}}
+
+    async def set_agent_status(
+        request: Request, agent_id: str, version: str, status: str
+    ) -> dict[str, Any]:
+        require_agent_admin(request)
+        record = await app_container.storage.set_agent_spec_status(
+            agent_id, version, status
+        )
+        if record is None:
+            raise AgentSpecNotFoundError(
+                f"AgentSpec '{agent_id}@{version}' is not in the DB catalog",
+                details={"agent_id": agent_id, "version": version},
+            )
+        return {"agent": {**record.public_dict(), "source": "db"}}
+
+    @app.post("/v1/admin/agents/{agent_id}/{version}/disable")
+    async def disable_agent(
+        agent_id: str, version: str, request: Request
+    ) -> dict[str, Any]:
+        return await set_agent_status(request, agent_id, version, "disabled")
+
+    @app.post("/v1/admin/agents/{agent_id}/{version}/enable")
+    async def enable_agent(
+        agent_id: str, version: str, request: Request
+    ) -> dict[str, Any]:
+        return await set_agent_status(request, agent_id, version, "active")
 
     # --- Sessions ---
     @app.post("/v1/sessions", status_code=201)
@@ -704,7 +806,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if agent_version and not agent_id:
             raise AgentSpecError("agent_version requires agent_id")
         if agent_id:
-            spec = app_container.agent_registry.get(agent_id, agent_version)
+            registry = await app_container.agent_catalog.load()
+            spec = registry.get(agent_id, agent_version)
             policy = await tenant_agent_policy(session_tenant)
             if not policy.is_allowed(spec.agent_id, spec.version):
                 raise AgentSpecTenantDeniedError(

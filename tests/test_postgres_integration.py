@@ -22,7 +22,12 @@ from agent_harness.core.tenant_context import tenant_context
 from agent_harness.rls import setup_rls_role
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
-from agent_harness.core.errors import ApprovalExpiredError, ConcurrencyConflictError
+from agent_harness.core.errors import (
+    ApprovalExpiredError,
+    ConcurrencyConflictError,
+    ConflictError,
+)
+from agent_harness.core.spec import AgentSpec, StoredAgentSpec
 from agent_harness.core.types import (
     ApiKey,
     ApprovalDecision,
@@ -485,6 +490,41 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
             except Exception:
                 pass
             await admin.close()
+
+    async def test_agent_spec_catalog_roundtrip(self) -> None:
+        record = StoredAgentSpec(
+            spec=AgentSpec(
+                agent_id="pg-agent",
+                version="1",
+                system_prompt="Postgres catalog agent.",
+                tools=("calculator",),
+                required_roles=("ops",),
+                model="pg-model",
+            ),
+            created_by="tester",
+        )
+        saved = await self.storage.create_agent_spec(record)
+        self.assertEqual(saved.status, "active")
+        self.assertEqual(saved.created_by, "tester")
+
+        with self.assertRaises(ConflictError):
+            await self.storage.create_agent_spec(record)
+
+        active = await self.storage.list_agent_specs()
+        self.assertEqual([item.spec.agent_id for item in active], ["pg-agent"])
+        self.assertEqual(active[0].spec.model, "pg-model")
+
+        disabled = await self.storage.set_agent_spec_status("pg-agent", "1", "disabled")
+        self.assertIsNotNone(disabled)
+        self.assertEqual(disabled.status, "disabled")
+        self.assertEqual(await self.storage.list_agent_specs(), [])
+        self.assertEqual(len(await self.storage.list_agent_specs(include_disabled=True)), 1)
+
+        enabled = await self.storage.set_agent_spec_status("pg-agent", "1", "active")
+        self.assertIsNotNone(enabled)
+        self.assertIsNone(
+            await self.storage.set_agent_spec_status("missing", "1", "active")
+        )
 
     async def test_tenant_agent_grants_roundtrip(self) -> None:
         first = await self.storage.upsert_tenant_agent_grant(

@@ -45,6 +45,17 @@ harness show-agent-policy --tenant acme
 curl http://localhost:8000/v1/sessions/{session_id}/agent
 ```
 
+Publish a DB-backed spec (immutable version):
+
+```bash
+curl -X POST http://localhost:8000/v1/admin/agents \
+  -H "Content-Type: application/json" \
+  -d @agent-spec.json
+
+curl http://localhost:8000/v1/admin/agents
+curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/disable
+```
+
 Semantics:
 
 - `agent_version` omitted → newest registered version; the session then pins it.

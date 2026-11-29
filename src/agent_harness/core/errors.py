@@ -147,3 +147,9 @@ class AgentSpecTenantDeniedError(HarnessError):
     """Raised when the tenant's Agent allowlist does not permit this spec."""
 
     code = "AGENT_SPEC_TENANT_DENIED"
+
+
+class AgentSpecConflictError(HarnessError):
+    """Raised when publishing a spec conflicts with static or existing versions."""
+
+    code = "AGENT_SPEC_CONFLICT"

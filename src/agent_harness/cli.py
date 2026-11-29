@@ -485,7 +485,8 @@ def run(
             session = Session(title="CLI Session")
             if agent_id:
                 try:
-                    spec = container.agent_registry.get(agent_id, agent_version)
+                    registry = await container.agent_catalog.load()
+                    spec = registry.get(agent_id, agent_version)
                     resolved = resolve_agent_spec(
                         spec,
                         tool_registry=container.tool_registry,

@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from importlib.metadata import entry_points
 from typing import Any, Mapping, Sequence
 
@@ -19,7 +20,7 @@ from agent_harness.core.errors import (
     AgentSpecNotFoundError,
     AgentSpecRoleDeniedError,
 )
-from agent_harness.core.types import TenantAgentGrant
+from agent_harness.core.types import TenantAgentGrant, utc_now
 from agent_harness.tools.registry import ToolRegistry
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -272,6 +273,35 @@ class ResolvedAgent:
 
 
 @dataclass(frozen=True)
+class StoredAgentSpec:
+    """A published AgentSpec row in the DB-backed catalog."""
+
+    spec: AgentSpec
+    status: str = "active"
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+    created_by: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in {"active", "disabled"}:
+            raise AgentSpecError(
+                f"invalid AgentSpec status: {self.status!r}",
+                details={"status": self.status},
+            )
+        if not isinstance(self.created_by, str):
+            raise AgentSpecError("StoredAgentSpec.created_by must be a string")
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            **self.spec.public_dict(),
+            "status": self.status,
+            "created_by": self.created_by,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True)
 class TenantAgentPolicy:
     """Tenant allowlist snapshot.
 
@@ -351,6 +381,9 @@ class AgentSpecRegistry:
 
     def latest_version(self, agent_id: str) -> str | None:
         return self._latest.get(agent_id)
+
+    def contains(self, agent_id: str, version: str) -> bool:
+        return (agent_id, version) in self._specs
 
     def versions(self, agent_id: str) -> list[AgentSpec]:
         """All registered versions for an agent, in registration order."""

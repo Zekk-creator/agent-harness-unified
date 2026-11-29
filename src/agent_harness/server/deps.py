@@ -99,6 +99,7 @@ def build_container(
         else:
             storage = PostgresStorage(
                 dsn=cfg.postgres.dsn,
+                app_dsn=cfg.postgres.app_dsn or None,
                 min_pool_size=cfg.postgres.min_pool_size,
                 max_pool_size=cfg.postgres.max_pool_size,
                 command_timeout=cfg.postgres.command_timeout_seconds,

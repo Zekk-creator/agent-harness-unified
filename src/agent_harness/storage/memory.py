@@ -60,6 +60,11 @@ class InMemoryStorage(StorageBackend):
             self._messages.setdefault(stored.session_id, [])
             return copy.deepcopy(stored)
 
+    async def get_session_tenant(self, session_id: str) -> str | None:
+        async with self._lock:
+            session = self._sessions.get(session_id)
+            return session.tenant_id if session else None
+
     async def get_session(
         self, session_id: str, *, tenant_id: str | None = None
     ) -> Session | None:

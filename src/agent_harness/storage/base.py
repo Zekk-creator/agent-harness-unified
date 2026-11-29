@@ -40,6 +40,9 @@ class StorageBackend(ABC):
     async def create_session(self, session: Session) -> Session: ...
 
     @abstractmethod
+    async def get_session_tenant(self, session_id: str) -> str | None: ...
+
+    @abstractmethod
     async def get_session(
         self, session_id: str, *, tenant_id: str | None = None
     ) -> Session | None: ...

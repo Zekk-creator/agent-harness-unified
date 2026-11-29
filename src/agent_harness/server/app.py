@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from agent_harness.core.api_keys import hash_api_key
 from agent_harness.core.auth import JWTVerificationError, JWTVerifier
 from agent_harness.core.metrics import METRICS
+from agent_harness.core.tenant_context import tenant_context
 from agent_harness.core.errors import (
     ApprovalExpiredError,
     ApprovalSelfReviewError,
@@ -309,9 +310,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if not required:
             tenant = request_tenant(request)
             if tenant:
-                limited = await rate_limit_response(tenant)
-                if limited is not None:
-                    return limited
+                with tenant_context(tenant):
+                    limited = await rate_limit_response(tenant)
+                    if limited is not None:
+                        return limited
+                    return await call_next(request)
             return await call_next(request)
 
         provided = request.headers.get("X-API-Key", "")
@@ -422,10 +425,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
 
         request.state.principal = principal
-        limited = await rate_limit_response(str(principal["tenant_id"]))
-        if limited is not None:
-            return limited
-        return await call_next(request)
+        with tenant_context(str(principal["tenant_id"])):
+            limited = await rate_limit_response(str(principal["tenant_id"]))
+            if limited is not None:
+                return limited
+            return await call_next(request)
 
     if app_container.otel_tracer is not None:
         from opentelemetry.propagate import extract
@@ -607,7 +611,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             user_roles=user_roles,
             metadata=req.metadata,
         )
-        created = await app_container.storage.create_session(session)
+        with tenant_context(session.tenant_id):
+            created = await app_container.storage.create_session(session)
         return created.to_dict()
 
     @app.get("/v1/sessions")
@@ -732,15 +737,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
 
         async def event_generator() -> AsyncIterator[str]:
-            async for event in app_container.runtime.stream_run(
-                session_id=req.session_id,
-                user_input=req.input,
-                model=req.model,
-                temperature=req.temperature,
-                metadata=req.metadata,
-                run_id=reserved_run_id,
-            ):
-                yield event.to_sse()
+            with tenant_context(session.tenant_id):
+                async for event in app_container.runtime.stream_run(
+                    session_id=req.session_id,
+                    user_input=req.input,
+                    model=req.model,
+                    temperature=req.temperature,
+                    metadata=req.metadata,
+                    run_id=reserved_run_id,
+                ):
+                    yield event.to_sse()
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from agent_harness.core.errors import (
     HarnessError,
     NotFoundError,
 )
+from agent_harness.core.tenant_context import current_tenant
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -60,13 +62,18 @@ class PostgresStorage(StorageBackend):
         max_pool_size: int = 10,
         command_timeout: float = 30.0,
         pool: Any | None = None,
+        app_dsn: str | None = None,
+        app_pool: Any | None = None,
     ) -> None:
         self.dsn = dsn
+        self.app_dsn = app_dsn
         self.min_pool_size = min_pool_size
         self.max_pool_size = max_pool_size
         self.command_timeout = command_timeout
         self._pool = pool
+        self._app_pool = app_pool
         self._owns_pool = pool is None
+        self._owns_app_pool = app_pool is None
 
     async def initialize(self) -> None:
         if self._pool is not None:
@@ -85,8 +92,22 @@ class PostgresStorage(StorageBackend):
             max_size=self.max_pool_size,
             command_timeout=self.command_timeout,
         )
+        if self.app_dsn:
+            self._app_pool = await asyncpg.create_pool(
+                dsn=self.app_dsn,
+                min_size=self.min_pool_size,
+                max_size=self.max_pool_size,
+                command_timeout=self.command_timeout,
+            )
 
     async def close(self) -> None:
+        if (
+            self._app_pool is not None
+            and self._owns_app_pool
+            and self._app_pool is not self._pool
+        ):
+            await self._app_pool.close()
+            self._app_pool = None
         if self._pool is not None and self._owns_pool:
             await self._pool.close()
             self._pool = None
@@ -96,19 +117,44 @@ class PostgresStorage(StorageBackend):
             raise HarnessError("PostgresStorage is not initialized. Call initialize() first.")
         return self._pool
 
-    async def healthcheck(self) -> bool:
-        pool = self._require_pool()
+    @asynccontextmanager
+    async def _acquire(self):
+        """Acquire an app-role connection and apply the current RLS tenant."""
+        pool = self._app_pool or self._require_pool()
+        tenant = current_tenant()
         async with pool.acquire() as conn:
+            if self._app_pool is not None and tenant:
+                await conn.execute(
+                    "SELECT set_config('app.tenant_id', $1, false)", tenant
+                )
+            try:
+                yield conn
+            finally:
+                if self._app_pool is not None and tenant:
+                    try:
+                        await conn.execute(
+                            "SELECT set_config('app.tenant_id', '', false)"
+                        )
+                    except Exception:
+                        pass
+
+    @asynccontextmanager
+    async def _admin_acquire(self):
+        """Acquire an owner/bypass connection for cross-tenant maintenance."""
+        async with self._require_pool().acquire() as conn:
+            yield conn
+
+    async def healthcheck(self) -> bool:
+        async with self._admin_acquire() as conn:
             val = await conn.fetchval("SELECT 1")
             return val == 1
 
     async def apply_migrations(self, migrations_dir: str | Path) -> list[str]:
         """Execute all .sql files in migrations_dir in lexical order inside a transaction."""
-        pool = self._require_pool()
         path = Path(migrations_dir)
         sql_files = sorted(path.glob("*.sql"))
         applied: list[str] = []
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             async with conn.transaction():
                 for sql_file in sql_files:
                     sql = sql_file.read_text(encoding="utf-8")
@@ -118,8 +164,7 @@ class PostgresStorage(StorageBackend):
 
     # --- Sessions ---
     async def create_session(self, session: Session) -> Session:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_sessions (
@@ -142,11 +187,17 @@ class PostgresStorage(StorageBackend):
             )
         return session
 
+    async def get_session_tenant(self, session_id: str) -> str | None:
+        async with self._admin_acquire() as conn:
+            return await conn.fetchval(
+                "SELECT tenant_id FROM harness_sessions WHERE session_id = $1",
+                session_id,
+            )
+
     async def get_session(
         self, session_id: str, *, tenant_id: str | None = None
     ) -> Session | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT session_id, tenant_id, user_id, title, system_prompt,
@@ -163,7 +214,6 @@ class PostgresStorage(StorageBackend):
     async def list_sessions(
         self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
     ) -> list[Session]:
-        pool = self._require_pool()
         conditions: list[str] = []
         params: list[Any] = []
         if tenant_id is not None:
@@ -182,14 +232,13 @@ class PostgresStorage(StorageBackend):
             ORDER BY updated_at DESC
             LIMIT ${len(params)}
         """
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(sql, *params)
         return [self._row_to_session(r) for r in rows]
 
     # --- Messages ---
     async def save_session_vault(self, session_id: str, vault: dict[str, Any]) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 UPDATE harness_sessions
@@ -205,8 +254,7 @@ class PostgresStorage(StorageBackend):
             raise NotFoundError(f"Session '{session_id}' not found")
 
     async def save_session_metadata(self, session_id: str, metadata: dict[str, Any]) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 UPDATE harness_sessions
@@ -222,8 +270,7 @@ class PostgresStorage(StorageBackend):
             raise NotFoundError(f"Session '{session_id}' not found")
 
     async def create_api_key(self, api_key: ApiKey) -> ApiKey:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             try:
                 row = await conn.fetchrow(
                     """
@@ -255,16 +302,14 @@ class PostgresStorage(StorageBackend):
         return self._row_to_api_key(row)
 
     async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM harness_api_keys WHERE key_hash = $1", key_hash
             )
         return self._row_to_api_key(row) if row is not None else None
 
     async def list_api_keys(self, tenant_id: str | None = None) -> list[ApiKey]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             if tenant_id is None:
                 rows = await conn.fetch(
                     "SELECT * FROM harness_api_keys ORDER BY created_at DESC"
@@ -277,8 +322,7 @@ class PostgresStorage(StorageBackend):
         return [self._row_to_api_key(row) for row in rows]
 
     async def revoke_api_key(self, key_id: str) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             updated = await conn.fetchval(
                 "UPDATE harness_api_keys SET active = FALSE WHERE key_id = $1 RETURNING key_id",
                 key_id,
@@ -287,8 +331,7 @@ class PostgresStorage(StorageBackend):
             raise NotFoundError(f"API key '{key_id}' not found")
 
     async def touch_api_key(self, key_id: str) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             await conn.execute(
                 "UPDATE harness_api_keys SET last_used_at = NOW() WHERE key_id = $1",
                 key_id,
@@ -297,8 +340,7 @@ class PostgresStorage(StorageBackend):
     async def begin_tool_invocation(
         self, invocation: ToolInvocation
     ) -> ToolInvocation | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             inserted = await conn.fetchrow(
                 """
                 INSERT INTO harness_tool_invocations (
@@ -335,8 +377,7 @@ class PostgresStorage(StorageBackend):
     async def finish_tool_invocation(
         self, run_id: str, tool_call_id: str, status: str, output: str | None
     ) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             updated = await conn.fetchval(
                 """
                 UPDATE harness_tool_invocations
@@ -356,8 +397,7 @@ class PostgresStorage(StorageBackend):
     async def get_tool_invocation(
         self, run_id: str, tool_call_id: str
     ) -> ToolInvocation | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM harness_tool_invocations
@@ -370,8 +410,7 @@ class PostgresStorage(StorageBackend):
 
     async def save_artifact(self, session_id: str, run_id: str, content: str) -> str:
         artifact_id = new_id("art")
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_artifacts (artifact_id, session_id, run_id, content)
@@ -393,8 +432,7 @@ class PostgresStorage(StorageBackend):
         *,
         tenant_id: str | None = None,
     ) -> tuple[str, int] | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT a.content
@@ -419,8 +457,7 @@ class PostgresStorage(StorageBackend):
     async def append_message(
         self, session_id: str, message: Message, *, run_id: str | None = None
     ) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             async with conn.transaction():
                 # 同一会话的并发 append 串行化，避免 MAX(seq_no)+1 竞争
                 await conn.execute(
@@ -459,8 +496,7 @@ class PostgresStorage(StorageBackend):
                 )
 
     async def list_messages(self, session_id: str) -> list[Message]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
@@ -481,8 +517,7 @@ class PostgresStorage(StorageBackend):
         *,
         tenant_id: str | None = None,
     ) -> tuple[list[Message], bool]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT m.message_id, m.role, m.content, m.name, m.tool_call_id,
@@ -507,8 +542,7 @@ class PostgresStorage(StorageBackend):
     async def list_sessions_with_vault(
         self, limit: int, after_session_id: str | None = None
     ) -> list[Session]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT *
@@ -526,8 +560,7 @@ class PostgresStorage(StorageBackend):
     async def update_session_vault_if(
         self, session_id: str, expected: dict[str, Any], new_vault: dict[str, Any]
     ) -> bool:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             updated = await conn.fetchval(
                 """
                 UPDATE harness_sessions
@@ -544,8 +577,7 @@ class PostgresStorage(StorageBackend):
     async def delete_session(
         self, session_id: str, *, tenant_id: str | None = None
     ) -> bool:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             async with conn.transaction():
                 await conn.execute(
                     """
@@ -576,8 +608,7 @@ class PostgresStorage(StorageBackend):
     async def count_sessions_before(
         self, cutoff: datetime, tenant_id: str | None = None
     ) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             count = await conn.fetchval(
                 """
                 SELECT COUNT(*)
@@ -598,8 +629,7 @@ class PostgresStorage(StorageBackend):
     async def purge_sessions_before(
         self, cutoff: datetime, tenant_id: str | None = None
     ) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             async with conn.transaction():
                 rows = await conn.fetch(
                     """
@@ -637,8 +667,7 @@ class PostgresStorage(StorageBackend):
         return len(session_ids)
 
     async def purge_idempotency_before(self, cutoff: datetime) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             count = await conn.fetchval(
                 """
                 WITH deleted AS (
@@ -653,8 +682,7 @@ class PostgresStorage(StorageBackend):
         return int(count)
 
     async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             count = await conn.fetchval(
                 """
                 WITH deleted AS (
@@ -670,13 +698,12 @@ class PostgresStorage(StorageBackend):
 
     # --- Runs & Checkpoints ---
     async def create_run(self, run: RunState) -> RunState:
-        pool = self._require_pool()
         run_meta = {
             **run.metadata,
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
             "_pending_approval_id": run.pending_approval_id,
         }
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_runs (
@@ -711,14 +738,13 @@ class PostgresStorage(StorageBackend):
         return run
 
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
-        pool = self._require_pool()
         now = utc_now()
         run_meta = {
             **run.metadata,
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
             "_pending_approval_id": run.pending_approval_id,
         }
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             if expected_version is not None:
                 row = await conn.fetchrow(
                     """
@@ -814,8 +840,7 @@ class PostgresStorage(StorageBackend):
     async def get_run(
         self, run_id: str, *, tenant_id: str | None = None
     ) -> RunState | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT r.run_id, r.session_id, r.status, r.model, r.current_step,
@@ -836,8 +861,7 @@ class PostgresStorage(StorageBackend):
     async def get_idempotency_record(
         self, tenant_id: str, scope: str, idempotency_key: str
     ) -> IdempotencyRecord | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM harness_idempotency_keys
@@ -850,8 +874,7 @@ class PostgresStorage(StorageBackend):
         return self._row_to_idempotency(row) if row is not None else None
 
     async def create_idempotency_record(self, record: IdempotencyRecord) -> bool:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             inserted = await conn.fetchval(
                 """
                 INSERT INTO harness_idempotency_keys (
@@ -873,8 +896,7 @@ class PostgresStorage(StorageBackend):
     async def delete_idempotency_record(
         self, tenant_id: str, scope: str, idempotency_key: str
     ) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 DELETE FROM harness_idempotency_keys
@@ -886,16 +908,14 @@ class PostgresStorage(StorageBackend):
             )
 
     async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM harness_tenant_quotas WHERE tenant_id = $1", tenant_id
             )
         return self._row_to_tenant_quota(row) if row is not None else None
 
     async def set_tenant_quota(self, quota: TenantQuota) -> TenantQuota:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO harness_tenant_quotas (
@@ -918,8 +938,7 @@ class PostgresStorage(StorageBackend):
         return self._row_to_tenant_quota(row)
 
     async def list_tenant_quotas(self) -> list[TenantQuota]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM harness_tenant_quotas ORDER BY tenant_id"
             )
@@ -928,8 +947,7 @@ class PostgresStorage(StorageBackend):
     async def increment_rate_limit(
         self, tenant_id: str, window_start: datetime
     ) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             count = await conn.fetchval(
                 """
                 INSERT INTO harness_rate_limit_windows (tenant_id, window_start, count)
@@ -944,8 +962,7 @@ class PostgresStorage(StorageBackend):
         return int(count)
 
     async def count_active_runs(self, tenant_id: str) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             count = await conn.fetchval(
                 """
                 SELECT COUNT(*)
@@ -961,8 +978,7 @@ class PostgresStorage(StorageBackend):
     async def get_tenant_usage(
         self, tenant_id: str, usage_date: date
     ) -> TenantUsage:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT * FROM harness_tenant_usage
@@ -983,8 +999,7 @@ class PostgresStorage(StorageBackend):
         runs_delta: int = 1,
         tokens_delta: int = 0,
     ) -> TenantUsage:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO harness_tenant_usage (
@@ -1007,8 +1022,7 @@ class PostgresStorage(StorageBackend):
     async def claim_pending_run(
         self, worker_id: str, lease_seconds: int
     ) -> RunState | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             row = await conn.fetchrow(
                 """
                 WITH candidate AS (
@@ -1042,8 +1056,7 @@ class PostgresStorage(StorageBackend):
     async def renew_run_lease(
         self, run_id: str, worker_id: str, lease_seconds: int
     ) -> bool:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             updated = await conn.fetchval(
                 """
                 UPDATE harness_runs
@@ -1061,8 +1074,7 @@ class PostgresStorage(StorageBackend):
         return updated is not None
 
     async def release_run_lease(self, run_id: str, worker_id: str) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 UPDATE harness_runs
@@ -1074,8 +1086,7 @@ class PostgresStorage(StorageBackend):
             )
 
     async def request_run_cancel(self, run_id: str) -> bool:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             updated = await conn.fetchval(
                 """
                 UPDATE harness_runs
@@ -1089,8 +1100,7 @@ class PostgresStorage(StorageBackend):
         return updated is not None
 
     async def cancel_pending_approvals(self, run_id: str) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 UPDATE harness_approvals
@@ -1101,8 +1111,7 @@ class PostgresStorage(StorageBackend):
             )
 
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_checkpoints (
@@ -1127,8 +1136,7 @@ class PostgresStorage(StorageBackend):
     async def list_checkpoints(
         self, run_id: str, *, tenant_id: str | None = None
     ) -> list[Checkpoint]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT c.checkpoint_id, c.run_id, c.session_id, c.step, c.status,
@@ -1145,8 +1153,7 @@ class PostgresStorage(StorageBackend):
         return [self._row_to_checkpoint(r) for r in rows]
 
     async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT checkpoint_id, run_id, session_id, step, status, state_json, created_at
@@ -1161,8 +1168,7 @@ class PostgresStorage(StorageBackend):
 
     # --- Approvals ---
     async def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_approvals (
@@ -1195,8 +1201,7 @@ class PostgresStorage(StorageBackend):
     async def get_approval(
         self, approval_id: str, *, tenant_id: str | None = None
     ) -> ApprovalRequest | None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
@@ -1216,14 +1221,13 @@ class PostgresStorage(StorageBackend):
     async def list_approvals(
         self, *, run_id: str | None = None, tenant_id: str | None = None
     ) -> list[ApprovalRequest]:
-        pool = self._require_pool()
         params: list[Any] = [tenant_id]
         conditions = ["($1::text IS NULL OR s.tenant_id = $1)"]
         if run_id is not None:
             params.append(run_id)
             conditions.insert(0, f"a.run_id = ${len(params)}")
         where_clause = " AND ".join(conditions)
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(
                 f"""
                 SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
@@ -1242,8 +1246,7 @@ class PostgresStorage(StorageBackend):
     async def expire_pending_approvals(
         self, now: datetime, escalation_seconds: int = 0
     ) -> int:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._admin_acquire() as conn:
             expired = await conn.fetchval(
                 """
                 WITH updated AS (
@@ -1275,10 +1278,9 @@ class PostgresStorage(StorageBackend):
     async def decide_approval(
         self, approval_id: str, decision: ApprovalDecision
     ) -> ApprovalRequest:
-        pool = self._require_pool()
         new_status = ApprovalStatus.APPROVED.value if decision.approved else ApprovalStatus.REJECTED.value
         now = utc_now()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             existing = await self.get_approval(approval_id)
             if existing is None:
                 raise NotFoundError(f"Approval '{approval_id}' not found")
@@ -1326,8 +1328,7 @@ class PostgresStorage(StorageBackend):
 
     # --- Traces ---
     async def save_trace_span(self, span: TraceSpan) -> None:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_trace_spans (
@@ -1352,8 +1353,7 @@ class PostgresStorage(StorageBackend):
     async def list_trace_spans(
         self, run_id: str, *, tenant_id: str | None = None
     ) -> list[TraceSpan]:
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT t.span_id, t.trace_id, t.parent_span_id, t.run_id, t.name,

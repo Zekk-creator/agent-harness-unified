@@ -7,6 +7,7 @@ import logging
 
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.metrics import METRICS
+from agent_harness.core.tenant_context import tenant_context
 from agent_harness.core.types import RunState, RunStatus, new_id, utc_now
 from agent_harness.storage.base import StorageBackend
 
@@ -77,36 +78,48 @@ class RunWorker:
             pass
 
     async def _execute(self, run_state: RunState) -> None:
-        heartbeat_task = asyncio.create_task(
-            self._heartbeat(run_state.run_id), name=f"{self.worker_id}-heartbeat"
-        )
-        try:
-            async for _ in self.runtime.stream_existing_run(run_id=run_state.run_id):
-                pass
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception("worker %s failed run %s", self.worker_id, run_state.run_id)
+        tenant = await self.storage.get_session_tenant(run_state.session_id)
+        with tenant_context(tenant):
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat(run_state.run_id), name=f"{self.worker_id}-heartbeat"
+            )
             try:
-                current = await self.storage.get_run(run_state.run_id)
-                if current is not None and current.status not in TERMINAL_STATUSES:
-                    current.status = RunStatus.FAILED
-                    current.error_code = "WORKER_ERROR"
-                    current.error_message = f"{type(exc).__name__}: {exc}"
-                    current.completed_at = utc_now()
-                    await self.storage.update_run(current)
-            except Exception:
-                logger.exception("worker failed to mark run %s failed", run_state.run_id)
-        finally:
-            heartbeat_task.cancel()
-            try:
-                await heartbeat_task
+                async for _ in self.runtime.stream_existing_run(
+                    run_id=run_state.run_id
+                ):
+                    pass
             except asyncio.CancelledError:
-                pass
-            try:
-                await self.storage.release_run_lease(run_state.run_id, self.worker_id)
-            except Exception:
-                logger.warning("worker failed to release lease for %s", run_state.run_id)
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "worker %s failed run %s", self.worker_id, run_state.run_id
+                )
+                try:
+                    current = await self.storage.get_run(run_state.run_id)
+                    if current is not None and current.status not in TERMINAL_STATUSES:
+                        current.status = RunStatus.FAILED
+                        current.error_code = "WORKER_ERROR"
+                        current.error_message = f"{type(exc).__name__}: {exc}"
+                        current.completed_at = utc_now()
+                        await self.storage.update_run(current)
+                except Exception:
+                    logger.exception(
+                        "worker failed to mark run %s failed", run_state.run_id
+                    )
+            finally:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                try:
+                    await self.storage.release_run_lease(
+                        run_state.run_id, self.worker_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "worker failed to release lease for %s", run_state.run_id
+                    )
 
     async def _heartbeat(self, run_id: str) -> None:
         while True:

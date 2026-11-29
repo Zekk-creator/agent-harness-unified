@@ -17,6 +17,8 @@ import asyncpg
 
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
 from agent_harness.core.maintenance import MaintenanceService
+from agent_harness.core.tenant_context import tenant_context
+from agent_harness.rls import setup_rls_role
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
 from agent_harness.core.errors import ApprovalExpiredError, ConcurrencyConflictError
@@ -528,6 +530,41 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
             ),
             ([], False),
         )
+
+
+    async def test_app_role_with_tenant_context(self) -> None:
+        role = f"harness_app_{uuid.uuid4().hex[:8]}"
+        password = "test-password"
+        await setup_rls_role(self.dsn, role, password, schema=self.schema)
+        app_pool = await asyncpg.create_pool(
+            f"postgresql://{role}:{password}@localhost:5433/postgres",
+            min_size=1,
+            max_size=2,
+            server_settings={"search_path": f'"{self.schema}"'},
+        )
+        app_storage = PostgresStorage(self.dsn, pool=self.pool, app_pool=app_pool)
+        try:
+            with tenant_context("tenant-a"):
+                created = await app_storage.create_session(
+                    Session(tenant_id="tenant-a", title="app-a")
+                )
+            with tenant_context("tenant-a"):
+                self.assertIsNotNone(
+                    await app_storage.get_session(created.session_id)
+                )
+            with tenant_context("tenant-b"):
+                self.assertIsNone(
+                    await app_storage.get_session(created.session_id)
+                )
+            self.assertEqual(await app_storage.list_sessions(), [])
+        finally:
+            await app_pool.close()
+            admin = await asyncpg.connect(self.dsn)
+            try:
+                await admin.execute(f'DROP OWNED BY "{role}"')
+                await admin.execute(f'DROP ROLE IF EXISTS "{role}"')
+            finally:
+                await admin.close()
 
 
 if __name__ == "__main__":

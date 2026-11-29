@@ -70,6 +70,7 @@ class OpenAICompatSettings:
 @dataclass(frozen=True)
 class PostgresSettings:
     dsn: str = "postgresql://harness:harness@localhost:5432/agent_harness"
+    app_dsn: str = ""
     min_pool_size: int = 2
     max_pool_size: int = 10
     command_timeout_seconds: float = 30.0
@@ -195,6 +196,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
                 "HARNESS_POSTGRES_DSN",
                 "postgresql://harness:harness@localhost:5432/agent_harness",
             ),
+            app_dsn=os.getenv("HARNESS_POSTGRES_APP_DSN", ""),
             min_pool_size=_env_int("HARNESS_POSTGRES_MIN_POOL_SIZE", 2),
             max_pool_size=_env_int("HARNESS_POSTGRES_MAX_POOL_SIZE", 10),
             command_timeout_seconds=_env_float("HARNESS_POSTGRES_COMMAND_TIMEOUT_SECONDS", 30.0),

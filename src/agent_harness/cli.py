@@ -16,6 +16,7 @@ from agent_harness.config import load_settings
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
+from agent_harness.rls import setup_rls_role
 from agent_harness.core.types import ApiKey, Session, TenantQuota, utc_now
 from agent_harness.server.app import create_app
 from agent_harness.server.deps import build_container
@@ -400,3 +401,17 @@ def doctor() -> None:
 
 if __name__ == "__main__":
     cli()
+
+
+@cli.command("rls-setup")
+@click.option("--role", required=True, help="Restricted PostgreSQL role name.")
+@click.option("--password", required=True, help="Password for the role.")
+@click.option("--schema", default="public", show_default=True)
+def rls_setup(role: str, password: str, schema: str) -> None:
+    """Create/update a non-owner role for PostgreSQL RLS."""
+    settings = load_settings()
+    asyncio.run(setup_rls_role(settings.postgres.dsn, role, password, schema=schema))
+    console.print(
+        f"[green]RLS role ready[/] {role} (schema={schema}); "
+        f"set HARNESS_POSTGRES_APP_DSN to use it."
+    )

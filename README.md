@@ -72,7 +72,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 104 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 105 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -489,12 +489,17 @@ async def sync_order(order_id: str) -> dict[str, str]:
 2. **PostgreSQL RLS**：`014_rls_tenant_isolation.sql` 对 13 张表启用 Row-Level Security，
    策略读取 `current_setting('app.tenant_id', true)`。
    - 迁移不 `FORCE` RLS，表 owner 仍可跑迁移/维护；
-   - **生产 API 应使用非 owner 数据库角色**，并每个请求执行：
-     ```sql
-     SET app.tenant_id = '<tenant>';
+   - 生产 API 使用非 owner 角色，连接池获取连接时自动执行
+     `set_config('app.tenant_id', <tenant>, false)`，释放前清空；
+   - 创建受限角色：
+     ```bash
+     harness rls-setup --role harness_app --password '...'
+     HARNESS_POSTGRES_APP_DSN=postgresql://harness_app:...@host/db harness serve
      ```
-   - worker 需要 `BYPASSRLS` 角色或按租户切换 context，否则 RLS 会阻止跨租户 claim；
-   - 当前仓库默认开发角色是 owner，生产部署需要显式创建受限角色。
+   - 不配置 `HARNESS_POSTGRES_APP_DSN` 时使用 owner 连接池（开发模式，RLS 被绕过）；
+   - worker 用 owner/bypass 连接池跨租户 claim，执行 run 时切换 tenant context；
+   - API 租户上下文来自认证主体；生产环境应开启 `HARNESS_AUTH_REQUIRED=true`，
+     否则无 tenant 的请求在 app role 下会被 RLS 拒绝。
 
 ## KMS
 

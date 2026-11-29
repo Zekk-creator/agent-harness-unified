@@ -134,7 +134,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             grants = await app_container.storage.list_tenant_agent_grants(tenant_id)
         return TenantAgentPolicy.from_grants(grants)
 
-    async def get_session_for_request(session_id: str, request: Request):
+    async def get_session_for_request(
+        session_id: str, request: Request, *, allow_approver: bool = False
+    ):
         tenant = request_tenant(request)
         session = await app_container.storage.get_session(
             session_id, tenant_id=tenant
@@ -145,21 +147,24 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             # 不区分“不存在”和“无权限”，避免租户探测
             raise NotFoundError(f"Session '{session_id}' not found")
         principal = request_principal(request)
-        if (
-            principal is not None
-            and principal.get("auth_type") == "jwt"
-            and not principal_can_review(principal)
-            and session.user_id != principal.get("user_id")
-        ):
-            raise NotFoundError(f"Session '{session_id}' not found")
+        if principal is not None and principal.get("auth_type") == "jwt":
+            can_cross_user = principal_is_admin(principal) or (
+                allow_approver and principal_can_review(principal)
+            )
+            if not can_cross_user and session.user_id != principal.get("user_id"):
+                raise NotFoundError(f"Session '{session_id}' not found")
         return session
 
-    async def get_run_for_request(run_id: str, request: Request):
+    async def get_run_for_request(
+        run_id: str, request: Request, *, allow_approver: bool = False
+    ):
         tenant = request_tenant(request)
         run_state = await app_container.storage.get_run(run_id, tenant_id=tenant)
         if run_state is None:
             raise NotFoundError(f"Run '{run_id}' not found")
-        await get_session_for_request(run_state.session_id, request)
+        await get_session_for_request(
+            run_state.session_id, request, allow_approver=allow_approver
+        )
         return run_state
 
     def ensure_no_spec_override(session, req: CreateRunRequest) -> None:
@@ -1010,7 +1015,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def resume_run(
         run_id: str, req: ResumeRunRequest, request: Request
     ) -> dict[str, Any]:
-        run_state = await get_run_for_request(run_id, request)
+        run_state = await get_run_for_request(
+            run_id, request, allow_approver=True
+        )
         reviewer = req.reviewer
         if req.approved is not None:
             target_approval_id = req.approval_id or run_state.pending_approval_id
@@ -1086,7 +1093,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         request: Request, run_id: str | None = None
     ) -> dict[str, Any]:
         if run_id is not None:
-            await get_run_for_request(run_id, request)
+            await get_run_for_request(run_id, request, allow_approver=True)
         await app_container.storage.expire_pending_approvals(
             utc_now(), app_container.settings.runtime.approval_escalation_seconds
         )
@@ -1098,7 +1105,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             filtered = []
             for item in items:
                 try:
-                    await get_run_for_request(item.run_id, request)
+                    await get_run_for_request(
+                        item.run_id, request, allow_approver=True
+                    )
                 except NotFoundError:
                     continue
                 filtered.append(item)
@@ -1119,7 +1128,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             raise NotFoundError(f"Approval '{approval_id}' not found")
         if approval.status == ApprovalStatus.EXPIRED:
             raise ApprovalExpiredError(f"Approval '{approval_id}' has expired")
-        await get_run_for_request(approval.run_id, request)
+        await get_run_for_request(
+            approval.run_id, request, allow_approver=True
+        )
         reviewer = resolve_reviewer(approval, request, req.reviewer)
         updated = await app_container.storage.decide_approval(
             approval_id,
@@ -1141,7 +1152,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         )
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
-        await get_run_for_request(approval.run_id, request)
+        await get_run_for_request(
+            approval.run_id, request, allow_approver=True
+        )
         arguments = await app_container.runtime.preview_approval_arguments(approval_id)
         return {"approval_id": approval_id, "arguments": arguments}
 

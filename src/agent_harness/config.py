@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger("agent_harness.config")
 
 
 def _load_dotenv_file(env_path: Path) -> None:
@@ -168,13 +171,116 @@ class HarnessSettings:
     jwt: JWTSettings = field(default_factory=JWTSettings)
     otel: OTelSettings = field(default_factory=OTelSettings)
 
+    def validate(self) -> None:
+        """Fail fast on impossible values; warn about unsafe production defaults."""
+        errors: list[str] = []
+        if self.storage_backend not in {"postgres", "memory"}:
+            errors.append(
+                f"HARNESS_STORAGE_BACKEND must be postgres or memory, got {self.storage_backend!r}"
+            )
+        if self.provider not in {"openai_compat", "mock"}:
+            errors.append(
+                f"HARNESS_PROVIDER must be openai_compat or mock, got {self.provider!r}"
+            )
+        if self.runtime.kms_provider not in {"http", "aws"}:
+            errors.append(
+                f"HARNESS_KMS_PROVIDER must be http or aws, got {self.runtime.kms_provider!r}"
+            )
+        if self.postgres.min_pool_size < 1:
+            errors.append("HARNESS_POSTGRES_MIN_POOL_SIZE must be >= 1")
+        if self.postgres.max_pool_size < self.postgres.min_pool_size:
+            errors.append("HARNESS_POSTGRES_MAX_POOL_SIZE must be >= min pool size")
+        if self.postgres.command_timeout_seconds <= 0:
+            errors.append("HARNESS_POSTGRES_COMMAND_TIMEOUT_SECONDS must be > 0")
+        for name, value in (
+            ("HARNESS_MAX_STEPS", self.runtime.max_steps),
+            ("HARNESS_MAX_TOTAL_TOKENS", self.runtime.max_total_tokens),
+            ("HARNESS_MAX_OUTPUT_TOKENS", self.runtime.max_output_tokens),
+            ("HARNESS_MAX_TOOL_CALLS_PER_STEP", self.runtime.max_tool_calls_per_step),
+            ("HARNESS_CONTEXT_MAX_TOKENS", self.runtime.context_max_tokens),
+            ("HARNESS_TOOL_OUTPUT_MAX_CHARS", self.runtime.tool_output_max_chars),
+            ("HARNESS_MAX_CONSECUTIVE_REPEATS", self.runtime.max_consecutive_repeats),
+            ("HARNESS_WORKER_CONCURRENCY", self.worker_concurrency),
+            ("HARNESS_WORKER_MAX_ATTEMPTS", self.worker_max_attempts),
+            ("HARNESS_WORKER_LEASE_SECONDS", self.worker_lease_seconds),
+        ):
+            if value < 1:
+                errors.append(f"{name} must be >= 1")
+        if self.runtime.run_timeout_seconds <= 0:
+            errors.append("HARNESS_RUN_TIMEOUT_SECONDS must be > 0")
+        if self.worker_poll_interval <= 0:
+            errors.append("HARNESS_WORKER_POLL_INTERVAL must be > 0")
+        if self.worker_heartbeat_interval_seconds < 0:
+            errors.append("HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS must be >= 0")
+        if self.worker_heartbeat_interval_seconds >= self.worker_lease_seconds:
+            errors.append(
+                "HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS must be below the lease"
+            )
+        if self.maintenance_interval_seconds < 1:
+            errors.append("HARNESS_MAINTENANCE_INTERVAL_SECONDS must be >= 1")
+        for name, value in (
+            ("HARNESS_IDEMPOTENCY_TTL_SECONDS", self.idempotency_ttl_seconds),
+            ("HARNESS_IDEMPOTENCY_ORPHAN_SECONDS", self.idempotency_orphan_seconds),
+            ("HARNESS_STALE_RUN_SECONDS", self.stale_run_seconds),
+            ("HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS", self.rate_limit_window_retention_seconds),
+        ):
+            if value < 0:
+                errors.append(f"{name} must be >= 0")
+        if self.openai.timeout_seconds <= 0:
+            errors.append("HARNESS_OPENAI_TIMEOUT_SECONDS must be > 0")
+        if self.openai.max_retries < 0:
+            errors.append("HARNESS_OPENAI_MAX_RETRIES must be >= 0")
+        if not 0.0 <= self.otel.sample_ratio <= 1.0:
+            errors.append("HARNESS_OTEL_SAMPLE_RATIO must be between 0 and 1")
+        if self.jwt.enabled and not (self.jwt.secret or self.jwt.jwks_url):
+            errors.append(
+                "HARNESS_JWT_ENABLED requires HARNESS_JWT_SECRET or HARNESS_JWT_JWKS_URL"
+            )
+        if errors:
+            raise ValueError("Invalid harness configuration: " + "; ".join(errors))
+
+        if (self.env or "").lower() == "production":
+            if not self.auth_required and not self.api_key and not self.jwt.enabled:
+                logger.warning(
+                    "HARNESS_ENV=production but API authentication is disabled; "
+                    "set HARNESS_AUTH_REQUIRED=true and issue tenant keys"
+                )
+            if (
+                not self.runtime.secret_key
+                and not self.runtime.kms_url
+                and not self.runtime.kms_aws_key_id
+            ):
+                logger.warning(
+                    "HARNESS_ENV=production but PII vault encryption is disabled; "
+                    "set HARNESS_SECRET_KEY or KMS"
+                )
+            if not self.postgres.app_dsn:
+                logger.warning(
+                    "HARNESS_ENV=production but HARNESS_POSTGRES_APP_DSN is empty; "
+                    "RLS is bypassed by the owner connection"
+                )
+
+
+def configure_logging(level: str) -> None:
+    """Apply HARNESS_LOG_LEVEL to the harness logger tree.
+
+    Uvicorn configures its own loggers separately; this keeps application
+    audit/info logs visible when running `harness serve`.
+    """
+    numeric = getattr(logging, (level or "INFO").upper(), logging.INFO)
+    logging.basicConfig(
+        level=numeric,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    logging.getLogger("agent_harness").setLevel(numeric)
+
 
 def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
     """Load HarnessSettings from environment variables (and optional .env file)."""
     if dotenv_path is not None:
         _load_dotenv_file(Path(dotenv_path))
 
-    return HarnessSettings(
+    settings = HarnessSettings(
         env=os.getenv("HARNESS_ENV", "development"),
         log_level=os.getenv("HARNESS_LOG_LEVEL", "INFO").upper(),
         host=os.getenv("HARNESS_HOST", "0.0.0.0"),
@@ -277,3 +383,5 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             timeout_seconds=_env_float("HARNESS_OTEL_TIMEOUT_SECONDS", 5.0),
         ),
     )
+    settings.validate()
+    return settings

@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -65,12 +66,22 @@ logger = logging.getLogger("agent_harness.server")
 
 def create_app(container: HarnessContainer | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
+    app_container = container or build_container()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await app_container.startup()
+        try:
+            yield
+        finally:
+            await app_container.shutdown()
+
     app = FastAPI(
         title="Agent Harness Runtime API",
         version="0.1.0",
         description="Application-level AI Agent Runtime with OpenAI-compatible protocol and PostgreSQL persistence.",
+        lifespan=lifespan,
     )
-    app_container = container or build_container()
     app.state.container = app_container
     jwt_verifier = (
         JWTVerifier(app_container.settings.jwt)
@@ -605,14 +616,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 time.perf_counter() - started,
                 labels,
             )
-
-    @app.on_event("startup")
-    async def _startup() -> None:
-        await app_container.startup()
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        await app_container.shutdown()
 
     @app.exception_handler(NotFoundError)
     async def _not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:

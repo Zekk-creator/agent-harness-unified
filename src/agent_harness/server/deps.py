@@ -100,6 +100,7 @@ def build_container(
 ) -> HarnessContainer:
     """Construct a fully wired HarnessContainer from settings and optional overrides."""
     cfg = settings or load_settings()
+    cfg.validate()
 
     if storage is None:
         if cfg.storage_backend == "memory":

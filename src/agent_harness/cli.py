@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,12 +13,13 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
-from agent_harness.config import load_settings
+from agent_harness.config import configure_logging, load_settings
 from agent_harness.core.api_keys import generate_api_key, hash_api_key
 from agent_harness.core.errors import HarnessError
 from agent_harness.core.pii import VaultCipher
 from agent_harness.core.rotation import VaultKeyRotation
-from agent_harness.core.spec import resolve_agent_spec
+from agent_harness.core.spec import TenantAgentPolicy, resolve_agent_spec
+from agent_harness.core.tenant_context import tenant_context
 from agent_harness.rls import setup_rls_role
 from agent_harness.core.types import (
     ApiKey,
@@ -45,6 +47,7 @@ def cli() -> None:
 def serve(host: str | None, port: int | None, reload: bool) -> None:
     """Start the Agent Harness FastAPI HTTP/SSE server."""
     settings = load_settings()
+    configure_logging(settings.log_level)
     bind_host = host or settings.host
     bind_port = port or settings.port
     console.print(
@@ -461,6 +464,8 @@ def rotate_vault_key_command(
     help="Role for AgentSpec required_roles checks (repeatable; default: user).",
 )
 @click.option("--model", default=None, help="Override model name (legacy sessions only).")
+@click.option("--tenant", default="default", show_default=True, help="Tenant id.")
+@click.option("--user", "user_id", default="anonymous", show_default=True, help="User id.")
 @click.option("--json-output", is_flag=True, default=False, help="Print raw JSON run state.")
 def run(
     prompt: str,
@@ -468,6 +473,8 @@ def run(
     agent_version: str | None,
     roles: tuple[str, ...],
     model: str | None,
+    tenant: str,
+    user_id: str,
     json_output: bool,
 ) -> None:
     """Execute a single prompt against the configured harness runtime."""
@@ -479,33 +486,54 @@ def run(
     settings = load_settings()
 
     async def _exec() -> dict:
-        container = build_container(settings)
+        # A one-shot CLI run must not become a background worker that steals
+        # async runs from the deployment queue.
+        cli_settings = replace(
+            settings, worker_enabled=False, maintenance_enabled=False
+        )
+        container = build_container(cli_settings)
         await container.startup()
         try:
-            session = Session(title="CLI Session")
-            if agent_id:
-                try:
-                    registry = await container.agent_catalog.load()
-                    spec = registry.get(agent_id, agent_version)
-                    resolved = resolve_agent_spec(
-                        spec,
-                        tool_registry=container.tool_registry,
-                        session_roles=roles or ("user",),
-                    )
-                except HarnessError as exc:
-                    raise click.ClickException(exc.message) from exc
-                session = Session(
-                    title=spec.description or spec.agent_id,
-                    user_roles=tuple(roles) or ("user",),
-                    **resolved.session_fields(),
-                )
-            session = await container.storage.create_session(session)
-            state = await container.runtime.run_and_return(
-                session_id=session.session_id,
-                user_input=prompt,
-                model=None if agent_id else model,
+            session = Session(
+                tenant_id=tenant,
+                user_id=user_id,
+                title="CLI Session",
             )
-            return state.to_dict()
+            with tenant_context(tenant):
+                if agent_id:
+                    try:
+                        registry = await container.agent_catalog.load()
+                        spec = registry.get(agent_id, agent_version)
+                        grants = await container.storage.list_tenant_agent_grants(
+                            tenant
+                        )
+                        policy = TenantAgentPolicy.from_grants(grants)
+                        if not policy.is_allowed(spec.agent_id, spec.version):
+                            raise click.ClickException(
+                                f"Agent '{spec.agent_id}@{spec.version}' is not "
+                                f"allowed for tenant '{tenant}'"
+                            )
+                        resolved = resolve_agent_spec(
+                            spec,
+                            tool_registry=container.tool_registry,
+                            session_roles=roles or ("user",),
+                        )
+                    except HarnessError as exc:
+                        raise click.ClickException(exc.message) from exc
+                    session = Session(
+                        tenant_id=tenant,
+                        user_id=user_id,
+                        title=spec.description or spec.agent_id,
+                        user_roles=tuple(roles) or ("user",),
+                        **resolved.session_fields(),
+                    )
+                session = await container.storage.create_session(session)
+                state = await container.runtime.run_and_return(
+                    session_id=session.session_id,
+                    user_input=prompt,
+                    model=None if agent_id else model,
+                )
+                return state.to_dict()
         finally:
             await container.shutdown()
 
@@ -524,6 +552,31 @@ def run(
 def doctor() -> None:
     """Inspect active configuration and check storage connectivity."""
     settings = load_settings()
+
+    async def _storage_check() -> tuple[bool, str]:
+        if settings.storage_backend == "memory":
+            return True, "memory backend (no external check)"
+        storage = PostgresStorage(
+            dsn=settings.postgres.dsn,
+            app_dsn=settings.postgres.app_dsn or None,
+            min_pool_size=1,
+            max_pool_size=2,
+        )
+        try:
+            await storage.initialize()
+            return await storage.healthcheck(), "postgres"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            await storage.close()
+
+    ok, storage_detail = asyncio.run(_storage_check())
+    vault = "enabled" if (
+        settings.runtime.secret_key
+        or settings.runtime.kms_url
+        or settings.runtime.kms_aws_key_id
+    ) else "disabled"
+
     table = Table(title="Agent Harness Configuration")
     table.add_column("Setting", style="cyan")
     table.add_column("Value", style="white")
@@ -532,19 +585,25 @@ def doctor() -> None:
     table.add_row("OpenAI Base URL", settings.openai.base_url)
     table.add_row("Model", settings.openai.model)
     table.add_row("Storage Backend", settings.storage_backend)
+    table.add_row("Storage Health", f"{'ok' if ok else 'FAILED'} ({storage_detail})")
+    table.add_row("Auth Required", str(settings.auth_required))
+    table.add_row(
+        "Platform Admin Role", settings.platform_admin_role
+    )
+    table.add_row(
+        "RLS App DSN", "configured" if settings.postgres.app_dsn else "owner connection"
+    )
+    table.add_row("Worker Enabled", str(settings.worker_enabled))
+    table.add_row("Worker Concurrency", str(settings.worker_concurrency))
     table.add_row("Max Steps", str(settings.runtime.max_steps))
     table.add_row("Max Total Tokens", str(settings.runtime.max_total_tokens))
     table.add_row("PII Redaction", str(settings.runtime.enable_pii_redaction))
-    table.add_row(
-        "Vault Encryption", "enabled" if settings.runtime.secret_key else "disabled"
-    )
+    table.add_row("Vault Encryption", vault)
     table.add_row("HITL High-Risk Gate", str(settings.runtime.require_approval_for_high_risk))
     table.add_row("Approval Timeout", f"{settings.runtime.approval_timeout_seconds}s")
     console.print(table)
-
-
-if __name__ == "__main__":
-    cli()
+    if not ok:
+        raise click.ClickException("storage connectivity check failed")
 
 
 @cli.command("rls-setup")
@@ -559,3 +618,7 @@ def rls_setup(role: str, password: str, schema: str) -> None:
         f"[green]RLS role ready[/] {role} (schema={schema}); "
         f"set HARNESS_POSTGRES_APP_DSN to use it."
     )
+
+
+if __name__ == "__main__":
+    cli()

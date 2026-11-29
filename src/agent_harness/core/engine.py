@@ -18,6 +18,7 @@ from agent_harness.core.errors import (
     AgentSpecError,
     ApprovalExpiredError,
     BudgetExceededError,
+    ConcurrencyConflictError,
     HarnessError,
     LoopDetectedError,
     NotFoundError,
@@ -424,6 +425,11 @@ class AgentRuntime:
             approval = await self.storage.decide_approval(target_approval_id, decision)
             self._notify("approval.decided", approval.to_dict())
 
+        # Only one resume may execute a run. The optimistic version update is a
+        # run-level lock; the loser gets RUN_BUSY instead of duplicating pending
+        # low/medium-risk tool calls.
+        run_state, execution_token = await self._acquire_execution_lock(run_state)
+
         approved_ids: set[str] = set()
         pending_calls = list(run_state.pending_tool_calls)
 
@@ -460,33 +466,36 @@ class AgentRuntime:
         # 关键：不在这里把 run 切成 RUNNING。
         # 等 pending 批次真正执行完再切，避免"状态已 RUNNING、工具未执行"时崩溃后永远无法恢复。
 
-        yield StreamEvent(
-            event="run.resumed",
-            run_id=run_state.run_id,
-            step=run_state.current_step,
-            data={
-                "approval_id": approval.approval_id,
-                "approval_status": approval.status.value,
-            },
-        )
+        try:
+            yield StreamEvent(
+                event="run.resumed",
+                run_id=run_state.run_id,
+                step=run_state.current_step,
+                data={
+                    "approval_id": approval.approval_id,
+                    "approval_status": approval.status.value,
+                },
+            )
 
-        async for event in self._execute_loop(
-            run_state=run_state,
-            session=session,
-            vault=vault,
-            system_prompt=session.system_prompt,
-            temperature=(
-                self._resolve_temperature(session, temperature)
-                if temperature is not None
-                else (
-                    run_state.temperature
-                    if run_state.temperature is not None
-                    else self._resolve_temperature(session, None)
-                )
-            ),
-            approved_tool_call_ids=approved_ids,
-        ):
-            yield event
+            async for event in self._execute_loop(
+                run_state=run_state,
+                session=session,
+                vault=vault,
+                system_prompt=session.system_prompt,
+                temperature=(
+                    self._resolve_temperature(session, temperature)
+                    if temperature is not None
+                    else (
+                        run_state.temperature
+                        if run_state.temperature is not None
+                        else self._resolve_temperature(session, None)
+                    )
+                ),
+                approved_tool_call_ids=approved_ids,
+            ):
+                yield event
+        finally:
+            await self._release_execution_lock(run_state.run_id, execution_token)
 
     async def _build_context_with_summary(
         self,
@@ -547,6 +556,48 @@ class AgentRuntime:
             history=active,
             extra_instructions=summary or None,
         )
+
+    async def _acquire_execution_lock(self, run_state: RunState) -> tuple[RunState, str]:
+        """Acquire a per-run resume lease using the optimistic version field.
+
+        A process crash leaves the token behind; it can be taken over after
+        2x run timeout. A concurrent resume sees a fresh token and gets RUN_BUSY.
+        """
+        now = utc_now()
+        stale_after = max(300.0, self.settings.run_timeout_seconds * 2.0)
+        if run_state.execution_token:
+            started = run_state.execution_started_at
+            if started is not None and (now - started).total_seconds() <= stale_after:
+                raise ConcurrencyConflictError(
+                    f"Run '{run_state.run_id}' is already being resumed",
+                    code="RUN_BUSY",
+                )
+        token = new_id("exec")
+        run_state.execution_token = token
+        run_state.execution_started_at = now
+        try:
+            updated = await self.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
+        except ConcurrencyConflictError as exc:
+            raise ConcurrencyConflictError(
+                f"Run '{run_state.run_id}' is already being resumed",
+                code="RUN_BUSY",
+            ) from exc
+        return updated, token
+
+    async def _release_execution_lock(self, run_id: str, token: str) -> None:
+        try:
+            loaded = await self.storage.get_run(run_id)
+            if loaded is None or loaded.execution_token != token:
+                return
+            loaded.execution_token = None
+            loaded.execution_started_at = None
+            await self.storage.update_run(loaded, expected_version=loaded.version)
+        except Exception:
+            # A stale token is recoverable after the timeout; never mask the
+            # run's terminal event because lock cleanup failed.
+            logger.warning("failed to release execution lock for run %s", run_id, exc_info=True)
 
     async def _execute_loop(
         self,
@@ -842,6 +893,12 @@ class AgentRuntime:
         """Execute a batch of tool calls; pause cleanly if any call requires HITL approval."""
         events: list[StreamEvent] = []
         step = run_state.current_step
+        call_ids = [call.id for call in tool_calls]
+        if len(call_ids) != len(set(call_ids)):
+            raise HarnessError(
+                "Model returned duplicate tool_call ids in one batch",
+                code="DUPLICATE_TOOL_CALL_ID",
+            )
         mw_ctx = MiddlewareContext(
             run_state=run_state,
             step=step,
@@ -852,10 +909,15 @@ class AgentRuntime:
         existing_messages = await self.storage.list_run_context_messages(
             run_state.session_id, run_state.run_id
         )
+        # Only tool responses belonging to *this* run count as completed. A
+        # provider may reuse ids like "call_0" across runs; including prior-run
+        # messages would silently skip the current tool execution.
         completed_tool_messages = {
             msg.tool_call_id: msg
             for msg in existing_messages
-            if msg.role == Role.TOOL and msg.tool_call_id
+            if msg.role == Role.TOOL
+            and msg.tool_call_id
+            and msg.run_id == run_state.run_id
         }
         completed_tool_call_ids = set(completed_tool_messages)
         fingerprints: list[str] = list(run_state.metadata.get("tool_fingerprints", []))

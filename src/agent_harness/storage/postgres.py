@@ -782,6 +782,10 @@ class PostgresStorage(StorageBackend):
             run_meta["_budget"] = dict(run.budget)
         if run.temperature is not None:
             run_meta["_temperature"] = run.temperature
+        if run.execution_token:
+            run_meta["_execution_token"] = run.execution_token
+            if run.execution_started_at is not None:
+                run_meta["_execution_started_at"] = run.execution_started_at.isoformat()
         async with self._acquire() as conn:
             if single_active:
                 # Serialize the check+insert per session. Without the advisory
@@ -856,6 +860,10 @@ class PostgresStorage(StorageBackend):
             run_meta["_budget"] = dict(run.budget)
         if run.temperature is not None:
             run_meta["_temperature"] = run.temperature
+        if run.execution_token:
+            run_meta["_execution_token"] = run.execution_token
+            if run.execution_started_at is not None:
+                run_meta["_execution_started_at"] = run.execution_started_at.isoformat()
         async with self._acquire() as conn:
             # Lease ownership is mutated only by claim/heartbeat/release. Writes
             # carry the caller's fencing token and are rejected after a reclaim.
@@ -1666,6 +1674,13 @@ class PostgresStorage(StorageBackend):
         pending_appr = meta.pop("_pending_approval_id", None)
         budget = meta.pop("_budget", None)
         temperature = meta.pop("_temperature", None)
+        execution_token = meta.pop("_execution_token", None)
+        execution_started_raw = meta.pop("_execution_started_at", None)
+        execution_started = (
+            datetime.fromisoformat(execution_started_raw)
+            if isinstance(execution_started_raw, str)
+            else execution_started_raw
+        )
         return RunState(
             run_id=row["run_id"],
             session_id=row["session_id"],
@@ -1690,6 +1705,8 @@ class PostgresStorage(StorageBackend):
             lease_owner=row["lease_owner"],
             lease_expires_at=row["lease_expires_at"],
             lease_token=row["lease_token"],
+            execution_token=execution_token,
+            execution_started_at=execution_started,
             attempts=int(row["attempts"]),
             budget=dict(budget) if isinstance(budget, dict) else None,
         )

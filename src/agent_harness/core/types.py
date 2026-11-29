@@ -448,6 +448,10 @@ class RunState:
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     lease_token: str | None = None
+    # Resume 执行锁：防止并发 /resume 重复执行同一批工具。不放进 to_dict，
+    # 通过 run metadata 的内部字段持久化。
+    execution_token: str | None = None
+    execution_started_at: datetime | None = None
     attempts: int = 0
     # 来自 AgentSpec 的预算覆盖；None 表示继承平台设置，运行时会取更小值。
     budget: dict[str, float] | None = None

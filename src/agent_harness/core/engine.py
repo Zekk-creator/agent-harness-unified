@@ -13,7 +13,7 @@ import time
 from typing import Any, AsyncIterator
 
 from agent_harness.config import RuntimeSettings
-from agent_harness.core.context import ContextManager, ContextSnapshot
+from agent_harness.core.context import ContextManager, ContextSnapshot, estimate_tokens
 from agent_harness.core.errors import (
     AgentSpecError,
     ApprovalExpiredError,
@@ -53,6 +53,7 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     StreamEvent,
+    Usage,
     ToolCall,
     ToolInvocation,
     ToolResult,
@@ -532,19 +533,33 @@ class AgentRuntime:
             "保留关键实体、结论与用户诉求，不要编造。\n\n"
             f"【已有摘要】{summary or '无'}\n\n【新增历史对话】\n{dropped_text}"
         )
+        _, max_total_tokens, _ = self._resolved_budgets(run_state)
+        summary_budget = max(
+            128,
+            min(self.settings.max_output_tokens, max_total_tokens - run_state.usage.total_tokens),
+        )
         try:
             summary_resp = await self.provider.generate(
                 ModelRequest(
                     messages=[Message(role=Role.USER, content=prompt)],
                     tools=[],
                     model=run_state.model,
+                    max_tokens=summary_budget,
                 )
             )
         except Exception:
             logger.warning("摘要压缩失败，降级为确定性裁剪", exc_info=True)
             return snapshot
 
-        run_state.usage.add(summary_resp.usage)
+        if summary_resp.usage.total_tokens > 0:
+            run_state.usage.add(summary_resp.usage)
+        else:
+            estimated = Usage(
+                prompt_tokens=estimate_tokens(prompt),
+                completion_tokens=estimate_tokens(summary_resp.content or ""),
+            )
+            estimated.total_tokens = estimated.prompt_tokens + estimated.completion_tokens
+            run_state.usage.add(estimated)
         cleaned = self.pii_sanitizer.sanitize_text(summary_resp.content or "", vault).strip()
         if cleaned:
             summary = cleaned
@@ -645,6 +660,8 @@ class AgentRuntime:
     ) -> AsyncIterator[StreamEvent]:
         trace_id = run_state.metadata.setdefault("trace_id", self.tracer.new_trace_id())
         loop_start = time.monotonic()
+        _, max_total_tokens, timeout_seconds = self._resolved_budgets(run_state)
+        deadline = loop_start + timeout_seconds
         tool_context = ToolContext(
             session_id=run_state.session_id,
             run_id=run_state.run_id,
@@ -672,6 +689,7 @@ class AgentRuntime:
                         approved_tool_call_ids=approved_tool_call_ids,
                         tool_context=tool_context,
                         allowed_tools=session.allowed_tools,
+                        deadline=deadline,
                     )
                     for ev in events:
                         yield ev
@@ -716,6 +734,13 @@ class AgentRuntime:
                     )
                     prompt_messages = await self.pipeline.run_before_model(mw_ctx, snapshot.messages)
 
+                    request_max_tokens = max(
+                        1,
+                        min(
+                            self.settings.max_output_tokens,
+                            max_total_tokens - run_state.usage.total_tokens,
+                        ),
+                    )
                     request = ModelRequest(
                         messages=prompt_messages,
                         tools=self.tool_registry.to_openai_tools(
@@ -723,6 +748,7 @@ class AgentRuntime:
                         ),
                         model=run_state.model,
                         temperature=temperature,
+                        max_tokens=request_max_tokens,
                     )
 
                     yield StreamEvent(
@@ -738,6 +764,7 @@ class AgentRuntime:
                     content_parts: list[str] = []
                     tool_calls: list[ToolCall] = []
                     finish_reason = "stop"
+                    usage_reported = False
 
                     async with self.tracer.span(
                         trace_id=trace_id,
@@ -760,8 +787,13 @@ class AgentRuntime:
                                 )
                             if chunk.tool_calls:
                                 tool_calls.extend(chunk.tool_calls)
-                            if chunk.usage:
+                            if chunk.usage and (
+                                chunk.usage.total_tokens
+                                or chunk.usage.prompt_tokens
+                                or chunk.usage.completion_tokens
+                            ):
                                 run_state.usage.add(chunk.usage)
+                                usage_reported = True
                             if chunk.finish_reason:
                                 finish_reason = chunk.finish_reason
 
@@ -771,6 +803,30 @@ class AgentRuntime:
                                 "tool_calls_count": len(tool_calls),
                                 "total_tokens": run_state.usage.total_tokens,
                             }
+                        )
+
+                    if not usage_reported:
+                        completion_text = "".join(content_parts)
+                        completion_tokens = estimate_tokens(completion_text)
+                        for call in tool_calls:
+                            completion_tokens += estimate_tokens(
+                                json.dumps(call.arguments, ensure_ascii=False)
+                            )
+                        estimated = Usage(
+                            prompt_tokens=snapshot.estimated_tokens,
+                            completion_tokens=completion_tokens,
+                        )
+                        estimated.total_tokens = (
+                            estimated.prompt_tokens + estimated.completion_tokens
+                        )
+                        run_state.usage.add(estimated)
+                    self._check_token_budget(run_state)
+
+                    if len(tool_calls) > self.settings.max_tool_calls_per_step:
+                        raise HarnessError(
+                            f"Model returned {len(tool_calls)} tool calls in one step; "
+                            f"limit is {self.settings.max_tool_calls_per_step}",
+                            code="TOO_MANY_TOOL_CALLS",
                         )
 
                     if await self._is_cancel_requested(run_state):
@@ -824,6 +880,7 @@ class AgentRuntime:
                         approved_tool_call_ids=approved_tool_call_ids,
                         tool_context=tool_context,
                         allowed_tools=session.allowed_tools,
+                        deadline=deadline,
                     )
                     for ev in events:
                         yield ev
@@ -892,11 +949,14 @@ class AgentRuntime:
             return True
         return False
 
-    async def _append_cancelled_tool_messages(
+    async def _append_unexecuted_tool_messages(
         self,
         run_state: RunState,
         tool_calls: list[ToolCall],
         completed_ids: set[str],
+        content: str,
+        *,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         for pending in tool_calls:
             if pending.id in completed_ids:
@@ -907,11 +967,25 @@ class AgentRuntime:
                     role=Role.TOOL,
                     name=pending.name,
                     tool_call_id=pending.id,
-                    content="[用户取消] 该工具调用未执行",
-                    metadata={"cancelled": True},
+                    content=content,
+                    metadata=metadata or {"unexecuted": True},
                 ),
                 run_id=run_state.run_id,
             )
+
+    async def _append_cancelled_tool_messages(
+        self,
+        run_state: RunState,
+        tool_calls: list[ToolCall],
+        completed_ids: set[str],
+    ) -> None:
+        await self._append_unexecuted_tool_messages(
+            run_state,
+            tool_calls,
+            completed_ids,
+            "[用户取消] 该工具调用未执行",
+            metadata={"cancelled": True},
+        )
 
     async def _execute_tool_batch(
         self,
@@ -923,6 +997,7 @@ class AgentRuntime:
         approved_tool_call_ids: set[str],
         tool_context: ToolContext,
         allowed_tools: list[str] | None,
+        deadline: float | None = None,
     ) -> tuple[bool, list[StreamEvent]]:
         """Execute a batch of tool calls; pause cleanly if any call requires HITL approval."""
         events: list[StreamEvent] = []
@@ -984,10 +1059,24 @@ class AgentRuntime:
                 continue
 
             if await self._is_cancel_requested(run_state):
-                await self._append_cancelled_tool_messages(
-                    run_state, tool_calls[idx:], completed_tool_call_ids
+                await self._append_unexecuted_tool_messages(
+                    run_state,
+                    tool_calls[idx:],
+                    completed_tool_call_ids,
+                    "[用户取消] 该工具调用未执行",
                 )
                 raise RunCancelledError("Run cancelled during tool batch")
+
+            if deadline is not None and time.monotonic() > deadline:
+                await self._append_unexecuted_tool_messages(
+                    run_state,
+                    tool_calls[idx:],
+                    completed_tool_call_ids,
+                    "[底座超时] 该工具调用因 run 墙钟预算耗尽未执行",
+                )
+                raise BudgetExceededError(
+                    "Exceeded run_timeout_seconds budget inside tool batch"
+                )
 
             fingerprint = self._tool_fingerprint(tool_call)
             repeats = self._count_trailing_repeats(fingerprints, fingerprint)
@@ -1321,7 +1410,7 @@ class AgentRuntime:
                 budget[key] = float(value)
         return budget or None
 
-    def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
+    def _resolved_budgets(self, run_state: RunState) -> tuple[int, int, float]:
         budget = run_state.budget or {}
         max_steps = self.settings.max_steps
         if "max_steps" in budget:
@@ -1332,6 +1421,21 @@ class AgentRuntime:
         timeout_seconds = self.settings.run_timeout_seconds
         if "run_timeout_seconds" in budget:
             timeout_seconds = min(timeout_seconds, float(budget["run_timeout_seconds"]))
+        return max_steps, max_tokens, timeout_seconds
+
+    def _check_token_budget(self, run_state: RunState) -> None:
+        _, max_tokens, _ = self._resolved_budgets(run_state)
+        if run_state.usage.total_tokens > max_tokens:
+            raise BudgetExceededError(
+                f"Exceeded max_total_tokens budget ({max_tokens})",
+                details={
+                    "max_total_tokens": max_tokens,
+                    "used_tokens": run_state.usage.total_tokens,
+                },
+            )
+
+    def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
+        max_steps, max_tokens, timeout_seconds = self._resolved_budgets(run_state)
 
         if run_state.current_step >= max_steps:
             raise BudgetExceededError(

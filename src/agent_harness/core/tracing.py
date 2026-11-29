@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -12,6 +13,8 @@ from opentelemetry.trace import Status, StatusCode
 
 from agent_harness.core.types import TraceSpan, new_id
 from agent_harness.storage.base import StorageBackend
+
+logger = logging.getLogger("agent_harness.tracing")
 
 
 class Tracer:
@@ -71,12 +74,12 @@ class Tracer:
                 if otel_span is not None:
                     otel_span.record_exception(exc)
                     otel_span.set_status(Status(StatusCode.ERROR, str(exc)))
-                await self._storage.save_trace_span(span)
+                await self._persist(span)
                 raise
             else:
                 if span.ended_at is None:
                     span.finish(status="ok")
-                await self._storage.save_trace_span(span)
+                await self._persist(span)
         finally:
             if otel_span is not None:
                 otel_span.set_attribute("harness.span.status", span.status)
@@ -87,6 +90,18 @@ class Tracer:
                 otel_span.end()
             if otel_token is not None:
                 otel_context.detach(otel_token)
+
+    async def _persist(self, span: TraceSpan) -> None:
+        """Tracing is observability, not a run precondition."""
+        try:
+            await self._storage.save_trace_span(span)
+        except Exception:
+            logger.warning(
+                "failed to persist trace span %s for run %s",
+                span.span_id,
+                span.run_id,
+                exc_info=True,
+            )
 
     @staticmethod
     def _otel_attr(value: Any) -> Any:

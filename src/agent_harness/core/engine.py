@@ -1361,7 +1361,17 @@ class AgentRuntime:
             status=run_state.status,
             state=run_state.to_dict(),
         )
-        await self.storage.save_checkpoint(ckpt)
+        try:
+            await self.storage.save_checkpoint(ckpt)
+        except Exception:
+            # Checkpoints are audit/recovery aids; a checkpoint storage failure
+            # must not turn a successful model/tool run into a failed run.
+            logger.warning(
+                "failed to persist checkpoint for run %s step %s",
+                run_state.run_id,
+                run_state.current_step,
+                exc_info=True,
+            )
 
     async def _record_tenant_usage(self, session: Session, run_state: RunState) -> None:
         METRICS.inc(

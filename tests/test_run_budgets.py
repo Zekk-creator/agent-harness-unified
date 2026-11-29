@@ -82,6 +82,37 @@ class TestRunBudgets(unittest.IsolatedAsyncioTestCase):
         )
         return run, storage, session
 
+    async def test_model_timeout_interrupts_stream_and_fails_run(self) -> None:
+        closed = asyncio.Event()
+
+        class SlowProvider(RecordingProvider):
+            async def stream(self, request):
+                try:
+                    await asyncio.sleep(2)
+                    yield ModelChunk(delta_content="too late", finish_reason="stop")
+                finally:
+                    closed.set()
+
+        run, _, _ = await asyncio.wait_for(
+            self._run(
+                SlowProvider(), runtime_settings=RuntimeSettings(run_timeout_seconds=0.05)
+            ),
+            timeout=1,
+        )
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertEqual(run.error_code, "BUDGET_EXCEEDED")
+        self.assertTrue(closed.is_set())
+
+    async def test_length_response_fails_instead_of_completing(self) -> None:
+        class TruncatedProvider(RecordingProvider):
+            async def stream(self, request):
+                yield ModelChunk(delta_content='{"partial":', finish_reason="length")
+
+        run, _, _ = await self._run(TruncatedProvider(), runtime_settings=RuntimeSettings())
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertEqual(run.error_code, "MODEL_OUTPUT_TRUNCATED")
+        self.assertIsNone(run.final_output)
+
     async def test_max_output_tokens_is_sent_to_provider(self) -> None:
         provider = RecordingProvider(usage=Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))
         run, _, _ = await self._run(

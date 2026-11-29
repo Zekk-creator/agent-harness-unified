@@ -8,12 +8,16 @@ validates and resolves it; business packages only submit it.
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.metadata import entry_points
 from typing import Any, Mapping, Sequence
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 
 from agent_harness.core.errors import (
     AgentSpecError,
@@ -114,6 +118,7 @@ class AgentSpec:
     limits: AgentLimits = field(default_factory=AgentLimits)
     description: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    output_schema: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.tools, str):
@@ -127,6 +132,15 @@ class AgentSpec:
             object.__setattr__(self, "limits", AgentLimits())
         elif isinstance(self.limits, Mapping):
             object.__setattr__(self, "limits", AgentLimits.from_dict(self.limits))
+        if self.output_schema is not None:
+            if not isinstance(self.output_schema, Mapping):
+                raise AgentSpecError("AgentSpec.output_schema must be a JSON Schema object")
+            try:
+                schema = json.loads(json.dumps(dict(self.output_schema), allow_nan=False))
+                Draft202012Validator.check_schema(schema)
+            except (TypeError, ValueError, SchemaError) as exc:
+                raise AgentSpecError("AgentSpec.output_schema is not a valid JSON Schema") from exc
+            object.__setattr__(self, "output_schema", schema)
         self.validate()
 
     def validate(self) -> None:
@@ -196,6 +210,7 @@ class AgentSpec:
             "limits": self.limits.to_dict(),
             "description": self.description,
             "metadata": dict(self.metadata),
+            **({"output_schema": copy.deepcopy(self.output_schema)} if self.output_schema is not None else {}),
         }
 
     def public_dict(self) -> dict[str, Any]:
@@ -210,6 +225,7 @@ class AgentSpec:
             "required_roles": list(self.required_roles),
             "limits": self.limits.to_dict(),
             "fingerprint": self.fingerprint,
+            **({"output_schema": copy.deepcopy(self.output_schema)} if self.output_schema is not None else {}),
         }
 
     @classmethod
@@ -243,6 +259,7 @@ class AgentSpec:
             limits=AgentLimits.from_dict(limits_raw),
             description=data.get("description", ""),
             metadata=dict(metadata_raw),
+            output_schema=data.get("output_schema"),
         )
 
 
@@ -421,6 +438,7 @@ def resolve_agent_spec(
     *,
     tool_registry: ToolRegistry,
     session_roles: Sequence[str] = (),
+    default_model: str | None = None,
 ) -> ResolvedAgent:
     """Validate a spec against the running tool registry and caller roles."""
     spec.validate()
@@ -446,7 +464,7 @@ def resolve_agent_spec(
         spec=spec,
         system_prompt=spec.system_prompt,
         allowed_tools=tuple(spec.tools),
-        model=spec.model,
+        model=spec.model or default_model,
         temperature=spec.temperature,
         limits=spec.limits.to_dict(),
     )

@@ -102,31 +102,20 @@ class TestRunEventHTTP(unittest.TestCase):
         ).json()
 
     def test_json_replay_and_sse_stream(self) -> None:
-        run = asyncio.run(
-            self.container.runtime.run_and_return(
+        async def finish_run():
+            run = await self.container.runtime.enqueue_run(
                 session_id=self.session["session_id"], user_input="go"
             )
-        )
-        asyncio.run(
-            self.storage.append_run_event(
-                StreamEvent(
-                    event="run.started",
-                    run_id=run.run_id,
-                    step=0,
-                    data={"session_id": self.session["session_id"]},
-                )
-            )
-        )
-        asyncio.run(
-            self.storage.append_run_event(
-                StreamEvent(
-                    event="run.completed",
-                    run_id=run.run_id,
-                    step=1,
-                    data={"output": "ok"},
-                )
-            )
-        )
+            await self.storage.append_run_event(StreamEvent(
+                event="run.started", run_id=run.run_id, step=0,
+            ))
+            run.status = RunStatus.COMPLETED
+            run.final_output = "hello event"
+            return await self.storage.update_run(run, expected_version=run.version)
+
+        run = asyncio.run(finish_run())
+        stored = asyncio.run(self.storage.list_run_events(run.run_id))
+        self.assertNotIn("output", stored[-1].data)
 
         replay = self.client.get(f"/v1/runs/{run.run_id}/events")
         self.assertEqual(replay.status_code, 200, replay.text)
@@ -134,6 +123,8 @@ class TestRunEventHTTP(unittest.TestCase):
             [item["event"] for item in replay.json()["events"]],
             ["run.started", "run.completed"],
         )
+        self.assertEqual(replay.json()["events"][-1]["data"]["output"], "hello event")
+        self.assertEqual(replay.json()["run_status"], "completed")
         after = self.client.get(f"/v1/runs/{run.run_id}/events?after_seq=1")
         self.assertEqual(
             [item["event"] for item in after.json()["events"]], ["run.completed"]
@@ -143,6 +134,7 @@ class TestRunEventHTTP(unittest.TestCase):
         self.assertEqual(stream.status_code, 200)
         self.assertIn("event: run.started", stream.text)
         self.assertIn("event: run.completed", stream.text)
+        self.assertIn("\"output\": \"hello event\"", stream.text)
         self.assertEqual(stream.headers.get("cache-control"), "no-cache")
 
 

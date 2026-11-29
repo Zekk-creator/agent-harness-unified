@@ -20,14 +20,16 @@ from agent_harness.providers.base import ModelChunk, ModelProvider, ModelRequest
 RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
 
 
-def _safe_parse_json(raw: str) -> dict[str, Any]:
-    if not raw or not raw.strip():
+def _parse_arguments(raw: str) -> dict[str, Any]:
+    if not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    except json.JSONDecodeError:
-        return {"_raw": raw}
+    except json.JSONDecodeError as exc:
+        raise ProviderError("Provider returned malformed tool arguments") from exc
+    if not isinstance(parsed, dict):
+        raise ProviderError("Provider tool arguments must be a JSON object")
+    return parsed
 
 
 class OpenAICompatProvider(ModelProvider):
@@ -113,14 +115,14 @@ class OpenAICompatProvider(ModelProvider):
                     await asyncio.sleep(self._backoff_seconds(attempt, retry_after))
                     continue
                 raise ProviderError(
-                    f"Provider returned HTTP {resp.status_code}: {resp.text[:400]}",
+                    f"Provider returned HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     retryable=True,
                 )
 
             if resp.status_code >= 400:
                 raise ProviderError(
-                    f"Provider returned HTTP {resp.status_code}: {resp.text[:400]}",
+                    f"Provider returned HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     retryable=False,
                 )
@@ -133,7 +135,7 @@ class OpenAICompatProvider(ModelProvider):
     def _parse_response(self, data: dict[str, Any], *, fallback_model: str) -> ModelResponse:
         choices = data.get("choices") or []
         if not choices:
-            raise ProviderError("Provider response contained empty choices", details={"raw": data})
+            raise ProviderError("Provider response contained empty choices")
         choice = choices[0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
@@ -145,7 +147,7 @@ class OpenAICompatProvider(ModelProvider):
                 ToolCall(
                     id=str(tc.get("id") or new_id("call")),
                     name=str(fn.get("name") or ""),
-                    arguments=_safe_parse_json(str(fn.get("arguments") or "")),
+                    arguments=_parse_arguments(str(fn.get("arguments") or "")),
                 )
             )
         usage_raw = data.get("usage") or {}
@@ -201,13 +203,14 @@ class OpenAICompatProvider(ModelProvider):
         # Accumulate partial tool_calls across SSE delta frames keyed by index
         tool_call_buffers: dict[int, dict[str, str]] = {}
         final_finish_reason: str | None = None
+        saw_done = False
+        saw_choice = False
         final_usage: Usage | None = None
 
         async with self._client.stream("POST", url, headers=self._headers(), json=payload) as resp:
             if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")
                 raise ProviderError(
-                    f"Provider stream returned HTTP {resp.status_code}: {body[:400]}",
+                    f"Provider stream returned HTTP {resp.status_code}",
                     status_code=resp.status_code,
                     retryable=resp.status_code in RETRYABLE_STATUS_CODES,
                     retry_after=resp.headers.get("Retry-After"),
@@ -221,11 +224,15 @@ class OpenAICompatProvider(ModelProvider):
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     event = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+
+                if not isinstance(event, dict) or event.get("error"):
+                    raise ProviderError("Provider returned an invalid completion event")
 
                 if event.get("model"):
                     model_name = str(event["model"])
@@ -241,6 +248,7 @@ class OpenAICompatProvider(ModelProvider):
                 choices = event.get("choices") or []
                 if not choices:
                     continue
+                saw_choice = True
                 choice = choices[0]
                 if choice.get("finish_reason"):
                     final_finish_reason = str(choice["finish_reason"])
@@ -261,14 +269,21 @@ class OpenAICompatProvider(ModelProvider):
                     if fn.get("arguments"):
                         buf["arguments"] += str(fn["arguments"])
 
+        if not saw_choice or (final_finish_reason is None and not saw_done):
+            raise ProviderError("Provider stream ended before completion", retryable=True)
+
+        if final_finish_reason in {None, "stop", "tool_calls"} and any(
+            not buffer["name"] for buffer in tool_call_buffers.values()
+        ):
+            raise ProviderError("Provider returned an unnamed tool call")
         assembled_calls = [
             ToolCall(
                 id=buf["id"] or new_id("call"),
                 name=buf["name"],
-                arguments=_safe_parse_json(buf["arguments"]),
+                arguments=_parse_arguments(buf["arguments"]),
             )
             for _, buf in sorted(tool_call_buffers.items())
-            if buf["name"]
+            if final_finish_reason in {None, "stop", "tool_calls"}
         ]
         yield ModelChunk(
             tool_calls=assembled_calls,

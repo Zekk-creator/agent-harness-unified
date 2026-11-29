@@ -61,11 +61,14 @@ class ToolRegistry:
             return True
         return any(role in roles for role in spec.required_roles)
 
-    def to_openai_tools(self, allowed_tools: list[str] | None = None) -> list[dict[str, Any]]:
+    def to_openai_tools(
+        self, allowed_tools: list[str] | None = None, *, roles: tuple[str, ...] | None = None
+    ) -> list[dict[str, Any]]:
         return [
             spec.to_openai_tool()
             for name, spec in self._tools.items()
             if self.is_allowed(name, allowed_tools)
+            and (roles is None or self.is_authorized(name, roles))
         ]
 
     def needs_approval(self, tool_name: str, *, require_for_high_risk: bool = True) -> bool:

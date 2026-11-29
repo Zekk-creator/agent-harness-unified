@@ -158,7 +158,7 @@ class TestAsyncRunAPI(unittest.TestCase):
 
 
 class _ExplodingRuntime:
-    async def stream_existing_run(self, *, run_id: str):
+    async def stream_existing_run(self, *, run_id: str, worker_lease_token=None):
         raise RuntimeError("provider exploded")
         yield  # pragma: no cover
 

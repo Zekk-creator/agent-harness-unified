@@ -8,12 +8,12 @@ import logging
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.tenant_context import tenant_context
-from agent_harness.core.types import RunState, RunStatus, new_id, utc_now
+from agent_harness.core.types import (
+    RunState, RunStatus, TERMINAL_RUN_EVENTS, TERMINAL_RUN_STATUSES, new_id, utc_now,
+)
 from agent_harness.storage.base import StorageBackend
 
 logger = logging.getLogger(__name__)
-
-TERMINAL_STATUSES = {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}
 
 
 class RunWorker:
@@ -123,7 +123,7 @@ class RunWorker:
 
         with tenant_context(tenant):
             if run_state.attempts > self.max_attempts:
-                await self._mark_failed(
+                await self._mark_failed_if_owned(
                     run_state,
                     code="MAX_ATTEMPTS",
                     message=(
@@ -140,7 +140,7 @@ class RunWorker:
                 name=f"{self.worker_id}-heartbeat",
             )
             execution_task = asyncio.create_task(
-                self._consume(run_state.run_id),
+                self._consume(run_state),
                 name=f"{self.worker_id}-exec-{run_state.run_id}",
             )
             lease_lost_task = asyncio.create_task(
@@ -174,7 +174,7 @@ class RunWorker:
                         execution_task.result()
                     except asyncio.CancelledError:
                         raise
-                    except Exception as exc:
+                    except Exception:
                         logger.exception(
                             "worker %s failed run %s",
                             self.worker_id,
@@ -183,7 +183,7 @@ class RunWorker:
                         await self._mark_failed_if_owned(
                             run_state,
                             code="WORKER_ERROR",
-                            message=f"{type(exc).__name__}: {exc}",
+                            message="Worker could not complete the run",
                         )
             except asyncio.CancelledError:
                 execution_task.cancel()
@@ -200,11 +200,19 @@ class RunWorker:
                 )
                 await self._release_lease(run_state)
 
-    async def _consume(self, run_id: str) -> None:
-        async for event in self.runtime.stream_existing_run(run_id=run_id):
+    async def _consume(self, run: RunState) -> None:
+        if run.status == RunStatus.WAITING_APPROVAL:
+            events = self.runtime.stream_resume_run(
+                run_id=run.run_id, worker_lease_token=run.lease_token
+            )
+        else:
+            events = self.runtime.stream_existing_run(
+                run_id=run.run_id, worker_lease_token=run.lease_token
+            )
+        async for event in events:
             # Token deltas are high-volume and not persisted; lifecycle/tool
             # events are durably replayed by GET /v1/runs/{id}/events[/stream].
-            if event.event == "token.delta":
+            if event.event == "token.delta" or event.event in TERMINAL_RUN_EVENTS:
                 continue
             try:
                 await self.storage.append_run_event(event)
@@ -215,7 +223,7 @@ class RunWorker:
                     "worker %s failed to persist event %s for run %s",
                     self.worker_id,
                     event.event,
-                    run_id,
+                    run.run_id,
                     exc_info=True,
                 )
 
@@ -229,12 +237,12 @@ class RunWorker:
                 and current.lease_owner == self.worker_id
                 and current.lease_token == run_state.lease_token
             )
-            if owned and current.status not in TERMINAL_STATUSES:
+            if owned and current.status not in TERMINAL_RUN_STATUSES:
                 current.status = RunStatus.FAILED
                 current.error_code = code
                 current.error_message = message
                 current.completed_at = utc_now()
-                await self.storage.update_run(current)
+                await self.storage.update_run(current, expected_version=current.version)
             elif current is not None and not owned:
                 logger.warning(
                     "worker %s lost lease for %s; leaving run to its new owner",
@@ -246,27 +254,20 @@ class RunWorker:
                 "worker failed to mark run %s failed", run_state.run_id
             )
 
-    async def _mark_failed(
-        self, run_state: RunState, *, code: str, message: str
-    ) -> None:
-        try:
-            current = await self.storage.get_run(run_state.run_id)
-            if current is None or current.status in TERMINAL_STATUSES:
-                return
-            current.status = RunStatus.FAILED
-            current.error_code = code
-            current.error_message = message
-            current.completed_at = utc_now()
-            await self.storage.update_run(current)
-        except Exception:
-            logger.exception(
-                "worker failed to mark run %s failed", run_state.run_id
-            )
-
     async def _release_lease(self, run_state: RunState) -> None:
         if run_state.lease_token is None:
             return
         try:
+            current = await self.storage.get_run(run_state.run_id)
+            if current is not None and (
+                current.status == RunStatus.RUNNING
+                or (
+                    current.status == RunStatus.WAITING_APPROVAL
+                    and current.resume_in_worker
+                    and current.pending_approval_id == run_state.pending_approval_id
+                )
+            ):
+                return
             await self.storage.release_run_lease(
                 run_state.run_id,
                 self.worker_id,

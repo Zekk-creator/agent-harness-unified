@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from contextlib import aclosing
 from datetime import timedelta
 from dataclasses import replace
 import hashlib
@@ -11,6 +12,11 @@ import json
 import logging
 import time
 from typing import Any, AsyncIterator
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from agent_harness.config import RuntimeSettings
 from agent_harness.core.context import (
@@ -66,7 +72,7 @@ from agent_harness.core.types import (
     new_id,
     utc_now,
 )
-from agent_harness.providers.base import ModelProvider, ModelRequest
+from agent_harness.providers.base import ModelChunk, ModelProvider, ModelRequest
 from agent_harness.storage.base import StorageBackend
 from agent_harness.tools.base import ToolContext
 from agent_harness.tools.builtins import create_artifact_tool
@@ -267,12 +273,15 @@ class AgentRuntime:
         )
 
     async def stream_existing_run(
-        self, *, run_id: str, temperature: float | None = None
+        self, *, run_id: str, temperature: float | None = None,
+        worker_lease_token: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """执行一个已存在（PENDING/RUNNING）的 run，供后台 worker 调用。"""
         run_state = await self.storage.get_run(run_id)
         if run_state is None:
             raise NotFoundError(f"Run '{run_id}' not found")
+        if worker_lease_token is not None and run_state.lease_token != worker_lease_token:
+            raise ConcurrencyConflictError("Worker no longer owns this run")
         session = await self.storage.get_session(run_state.session_id)
         if session is None:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
@@ -416,6 +425,7 @@ class AgentRuntime:
         approval_id: str | None = None,
         decision: ApprovalDecision | None = None,
         temperature: float | None = None,
+        worker_lease_token: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Resume a WAITING_APPROVAL run from its persisted checkpoint."""
         run_state = await self.storage.get_run(run_id)
@@ -426,7 +436,9 @@ class AgentRuntime:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
         vault = await self._load_vault(session)
 
-        if run_state.cancel_requested or run_state.status == RunStatus.CANCELLED:
+        if run_state.status == RunStatus.CANCELLED or (
+            run_state.cancel_requested and worker_lease_token is None
+        ):
             raise HarnessError(
                 f"Run '{run_id}' has been cancelled",
                 code="RUN_CANCELLED",
@@ -468,6 +480,16 @@ class AgentRuntime:
                 code="INVALID_RUN_STATE",
             )
 
+        if target_approval_id != run_state.pending_approval_id:
+            raise ConcurrencyConflictError("Approval is no longer the run's current decision")
+        if run_state.resume_in_worker:
+            if worker_lease_token is None or run_state.lease_token != worker_lease_token:
+                raise ConcurrencyConflictError(
+                    "Run is queued for approval resume by a worker", code="RUN_BUSY"
+                )
+        elif worker_lease_token is not None:
+            raise ConcurrencyConflictError("Worker no longer owns this approval resume")
+
         if approval.status == ApprovalStatus.PENDING:
             if decision is None:
                 raise HarnessError(
@@ -477,63 +499,62 @@ class AgentRuntime:
             approval = await self.storage.decide_approval(target_approval_id, decision)
             self._notify("approval.decided", approval.to_dict())
 
-        # Only one resume may execute a run. The optimistic version update is a
-        # run-level lock; the loser gets RUN_BUSY instead of duplicating pending
-        # low/medium-risk tool calls.
-        run_state, execution_token = await self._acquire_execution_lock(run_state)
-
-        approved_ids: set[str] = set()
-        pending_calls = list(run_state.pending_tool_calls)
-
-        if approval.status == ApprovalStatus.APPROVED:
-            approved_ids.add(
-                self._approval_binding(
-                    ToolCall(
-                        id=approval.tool_call_id,
-                        name=approval.tool_name,
-                        arguments=approval.arguments,
-                    )
-                )
+        execution_token = None
+        renew_task = None
+        if worker_lease_token is None:
+            run_state, execution_token = await self._acquire_execution_lock(run_state)
+            renew_task = asyncio.create_task(
+                self._renew_execution_lock(run_state.run_id, execution_token)
             )
-        elif approval.status == ApprovalStatus.REJECTED:
-            # 注入驳回消息并把该调用移出待执行队列；重试时按 tool_call_id 去重
-            existing_messages = await self.storage.list_run_context_messages(
-                run_state.session_id, run_state.run_id
-            )
-            already_notified = any(
-                msg.role == Role.TOOL
-                and msg.tool_call_id == approval.tool_call_id
-                and msg.run_id == run_state.run_id
-                for msg in existing_messages
-            )
-            if not already_notified:
-                rejection_msg = Message(
-                    role=Role.TOOL,
-                    name=approval.tool_name,
-                    tool_call_id=approval.tool_call_id,
-                    content=(
-                        f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
-                        f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
-                    ),
-                    metadata={
-                        "approval_id": approval.approval_id,
-                        "approved": False,
-                        "step": approval.step,
-                    },
-                )
-                await self.storage.append_message(
-                    run_state.session_id, rejection_msg, run_id=run_state.run_id
-                )
-            pending_calls = [tc for tc in pending_calls if tc.id != approval.tool_call_id]
-
-        run_state.pending_tool_calls = pending_calls
-        renew_task = asyncio.create_task(
-            self._renew_execution_lock(run_state.run_id, execution_token)
-        )
-        # 关键：不在这里把 run 切成 RUNNING。
-        # 等 pending 批次真正执行完再切，避免"状态已 RUNNING、工具未执行"时崩溃后永远无法恢复。
 
         try:
+            approved_ids: set[str] = set()
+            pending_calls = list(run_state.pending_tool_calls)
+
+            if approval.status == ApprovalStatus.APPROVED:
+                approved_ids.add(
+                    self._approval_binding(
+                        ToolCall(
+                            id=approval.tool_call_id,
+                            name=approval.tool_name,
+                            arguments=approval.arguments,
+                        )
+                    )
+                )
+            elif approval.status == ApprovalStatus.REJECTED:
+                # 注入驳回消息并把该调用移出待执行队列；重试时按 tool_call_id 去重
+                existing_messages = await self.storage.list_run_context_messages(
+                    run_state.session_id, run_state.run_id
+                )
+                already_notified = any(
+                    msg.role == Role.TOOL
+                    and msg.tool_call_id == approval.tool_call_id
+                    and msg.run_id == run_state.run_id
+                    and msg.metadata.get("approval_id") == approval.approval_id
+                    for msg in existing_messages
+                )
+                if not already_notified:
+                    rejection_msg = Message(
+                        role=Role.TOOL,
+                        name=approval.tool_name,
+                        tool_call_id=approval.tool_call_id,
+                        content=(
+                            f"Tool call '{approval.tool_name}' was REJECTED by reviewer "
+                            f"'{approval.reviewer or 'operator'}'. Reason: {approval.review_comment or 'Not approved'}."
+                        ),
+                        metadata={
+                            "approval_id": approval.approval_id,
+                            "approved": False,
+                            "step": approval.step,
+                        },
+                    )
+                    await self.storage.append_message(
+                        run_state.session_id, rejection_msg, run_id=run_state.run_id
+                    )
+                pending_calls = [tc for tc in pending_calls if tc.id != approval.tool_call_id]
+
+            run_state.pending_tool_calls = pending_calls
+
             yield StreamEvent(
                 event="run.resumed",
                 run_id=run_state.run_id,
@@ -562,12 +583,13 @@ class AgentRuntime:
             ):
                 yield event
         finally:
-            renew_task.cancel()
-            try:
-                await renew_task
-            except asyncio.CancelledError:
-                pass
-            await self._release_execution_lock(run_state.run_id, execution_token)
+            if renew_task is not None and execution_token is not None:
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except asyncio.CancelledError:
+                    pass
+                await self._release_execution_lock(run_state.run_id, execution_token)
 
     async def _renew_execution_lock(self, run_id: str, token: str) -> None:
         stale_after = max(300.0, self.settings.run_timeout_seconds * 2.0)
@@ -594,6 +616,7 @@ class AgentRuntime:
         system_prompt: str,
         history: list[Message],
         vault: PIIVault,
+        deadline: float,
     ) -> ContextSnapshot:
         compacted_ids = set(session.metadata.get("compacted_message_ids", []))
         summary = str(session.metadata.get("compacted_summary", "") or "")
@@ -623,20 +646,26 @@ class AgentRuntime:
             f"【已有摘要】{summary or '无'}\n\n【新增历史对话】\n{dropped_text}"
         )
         _, max_total_tokens, _ = self._resolved_budgets(run_state)
-        summary_budget = max(
-            128,
-            min(self.settings.max_output_tokens, max_total_tokens - run_state.usage.total_tokens),
+        summary_budget = min(
+            self.settings.max_output_tokens, max_total_tokens - run_state.usage.total_tokens
         )
+        if summary_budget <= 0:
+            self._check_token_budget(run_state)
+            return snapshot
+        timeout = asyncio.timeout_at(deadline)
         try:
-            summary_resp = await self.provider.generate(
-                ModelRequest(
-                    messages=[Message(role=Role.USER, content=prompt)],
-                    tools=[],
-                    model=run_state.model,
-                    max_tokens=summary_budget,
+            async with timeout:
+                summary_resp = await self.provider.generate(
+                    ModelRequest(
+                        messages=[Message(role=Role.USER, content=prompt)],
+                        tools=[],
+                        model=run_state.model,
+                        max_tokens=summary_budget,
+                    )
                 )
-            )
-        except Exception:
+        except Exception as exc:
+            if timeout.expired():
+                raise BudgetExceededError("Run timed out while summarizing context") from exc
             logger.warning("摘要压缩失败，降级为确定性裁剪", exc_info=True)
             return snapshot
 
@@ -649,6 +678,8 @@ class AgentRuntime:
             )
             estimated.total_tokens = estimated.prompt_tokens + estimated.completion_tokens
             run_state.usage.add(estimated)
+        if summary_resp.finish_reason != "stop":
+            return snapshot
         cleaned = self.pii_sanitizer.sanitize_text(summary_resp.content or "", vault).strip()
         if cleaned:
             summary = cleaned
@@ -755,9 +786,18 @@ class AgentRuntime:
         approved_tool_call_ids: set[str],
     ) -> AsyncIterator[StreamEvent]:
         trace_id = run_state.metadata.setdefault("trace_id", self.tracer.new_trace_id())
-        loop_start = time.monotonic()
         _, max_total_tokens, timeout_seconds = self._resolved_budgets(run_state)
-        deadline = loop_start + timeout_seconds
+        loop_now = asyncio.get_running_loop().time()
+        started_at = utc_now().timestamp()
+        if run_state.execution_deadline_at is None:
+            remaining = run_state.execution_time_remaining
+            duration = min(remaining, timeout_seconds) if remaining is not None else timeout_seconds
+            run_state.execution_deadline_at = started_at + duration
+            run_state.execution_time_remaining = None
+            run_state = await self.storage.update_run(run_state, expected_version=run_state.version)
+        deadline = loop_now + min(
+            timeout_seconds, run_state.execution_deadline_at - started_at
+        )
         if (
             not run_state.pending_tool_calls
             and run_state.status == RunStatus.RUNNING
@@ -817,6 +857,7 @@ class AgentRuntime:
                     # pending 批次已执行完，这里才是安全的状态切换点
                     run_state.status = RunStatus.RUNNING
                     run_state.pending_approval_id = None
+                    run_state.resume_in_worker = False
                     run_state = await self.storage.update_run(
                         run_state, expected_version=run_state.version
                     )
@@ -825,6 +866,7 @@ class AgentRuntime:
                     # 例如驳回后没有剩余待执行调用：切回 RUNNING 再进入主循环
                     run_state.status = RunStatus.RUNNING
                     run_state.pending_approval_id = None
+                    run_state.resume_in_worker = False
                     run_state = await self.storage.update_run(
                         run_state, expected_version=run_state.version
                     )
@@ -841,7 +883,7 @@ class AgentRuntime:
                         )
                     if await self._is_cancel_requested(run_state):
                         raise RunCancelledError("Run cancelled by operator")
-                    self._check_budgets(run_state, loop_start)
+                    self._check_budgets(run_state, deadline)
                     run_state.current_step += 1
                     step = run_state.current_step
                     mw_ctx = MiddlewareContext(run_state=run_state, step=step, pii_vault=vault)
@@ -857,6 +899,7 @@ class AgentRuntime:
                         system_prompt=system_prompt,
                         history=history,
                         vault=vault,
+                        deadline=deadline,
                     )
                     prompt_messages = await self.pipeline.run_before_model(mw_ctx, snapshot.messages)
 
@@ -870,7 +913,7 @@ class AgentRuntime:
                     request = ModelRequest(
                         messages=prompt_messages,
                         tools=self.tool_registry.to_openai_tools(
-                            allowed_tools=session.allowed_tools
+                            allowed_tools=session.allowed_tools, roles=tool_context.roles
                         ),
                         model=run_state.model,
                         temperature=temperature,
@@ -889,7 +932,7 @@ class AgentRuntime:
 
                     content_parts: list[str] = []
                     tool_calls: list[ToolCall] = []
-                    finish_reason = "stop"
+                    finish_reason = None
                     usage_reported = False
 
                     async with self.tracer.span(
@@ -900,28 +943,29 @@ class AgentRuntime:
                         kind="llm",
                         attributes={"step": step, "model": run_state.model},
                     ) as llm_span:
-                        async for chunk in self.provider.stream(request):
-                            if chunk.model:
-                                run_state.model = chunk.model
-                            if chunk.delta_content:
-                                content_parts.append(chunk.delta_content)
-                                yield StreamEvent(
-                                    event="token.delta",
-                                    run_id=run_state.run_id,
-                                    step=step,
-                                    data={"delta": chunk.delta_content},
-                                )
-                            if chunk.tool_calls:
-                                tool_calls.extend(chunk.tool_calls)
-                            if chunk.usage and (
-                                chunk.usage.total_tokens
-                                or chunk.usage.prompt_tokens
-                                or chunk.usage.completion_tokens
-                            ):
-                                run_state.usage.add(chunk.usage)
-                                usage_reported = True
-                            if chunk.finish_reason:
-                                finish_reason = chunk.finish_reason
+                        async with aclosing(self._stream_model(request, deadline)) as stream:
+                            async for chunk in stream:
+                                if chunk.model:
+                                    run_state.model = chunk.model
+                                if chunk.delta_content:
+                                    content_parts.append(chunk.delta_content)
+                                    yield StreamEvent(
+                                        event="token.delta",
+                                        run_id=run_state.run_id,
+                                        step=step,
+                                        data={"delta": chunk.delta_content},
+                                    )
+                                if chunk.tool_calls:
+                                    tool_calls.extend(chunk.tool_calls)
+                                if chunk.usage and (
+                                    chunk.usage.total_tokens
+                                    or chunk.usage.prompt_tokens
+                                    or chunk.usage.completion_tokens
+                                ):
+                                    run_state.usage.add(chunk.usage)
+                                    usage_reported = True
+                                if chunk.finish_reason:
+                                    finish_reason = chunk.finish_reason
 
                         llm_span.attributes.update(
                             {
@@ -948,6 +992,16 @@ class AgentRuntime:
                         run_state.usage.add(estimated)
                     self._check_token_budget(run_state)
 
+                    if finish_reason == "length":
+                        raise HarnessError("Model output was truncated", code="MODEL_OUTPUT_TRUNCATED")
+                    if finish_reason not in {"stop", "tool_calls"} or (
+                        finish_reason == "tool_calls" and not tool_calls
+                    ):
+                        raise HarnessError(
+                            "Model did not finish a usable response",
+                            code="MODEL_RESPONSE_INCOMPLETE",
+                        )
+
                     if len(tool_calls) > self.settings.max_tool_calls_per_step:
                         raise HarnessError(
                             f"Model returned {len(tool_calls)} tool calls in one step; "
@@ -971,6 +1025,11 @@ class AgentRuntime:
                         metadata={"step": step, "finish_reason": finish_reason},
                     )
                     assistant_msg = await self.pipeline.run_after_model(mw_ctx, assistant_msg)
+                    if not assistant_msg.tool_calls:
+                        rendered_output = self.pii_sanitizer.restore_text(
+                            assistant_msg.content, vault
+                        )
+                        self._validate_final_output(session, rendered_output)
                     # Persist PII placeholders before the message that references
                     # them; a crash in between must not leave un-restorable text.
                     await self._persist_vault(run_state.session_id, vault)
@@ -982,12 +1041,11 @@ class AgentRuntime:
                     await self._save_checkpoint(run_state)
 
                     if not assistant_msg.tool_calls:
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise BudgetExceededError("Run timed out before completion")
                         run_state.status = RunStatus.COMPLETED
                         # 落库存占位符；出口由 render_run_state / 事件负责还原
                         run_state.final_output = assistant_msg.content
-                        rendered_output = self.pii_sanitizer.restore_text(
-                            assistant_msg.content, vault
-                        )
                         run_state.completed_at = utc_now()
                         run_state = await self.storage.update_run(
                             run_state, expected_version=run_state.version
@@ -1058,6 +1116,7 @@ class AgentRuntime:
         except HarnessError as exc:
             await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
+            run_state.final_output = None
             run_state.error_code = exc.code
             run_state.error_message = exc.message
             run_state.completed_at = utc_now()
@@ -1076,6 +1135,7 @@ class AgentRuntime:
             logger.exception("unhandled run failure for %s", run_state.run_id)
             await self._persist_vault(run_state.session_id, vault)
             run_state.status = RunStatus.FAILED
+            run_state.final_output = None
             run_state.error_code = "INTERNAL_ERROR"
             run_state.error_message = "Internal server error"
             run_state.completed_at = utc_now()
@@ -1090,6 +1150,41 @@ class AgentRuntime:
                 step=run_state.current_step,
                 data={"error_code": "INTERNAL_ERROR", "error_message": run_state.error_message},
             )
+
+    @staticmethod
+    def _validate_final_output(session: Session, output: str) -> None:
+        spec = session.agent_spec.get("spec") or {}
+        schema = spec.get("output_schema")
+        if schema is None:
+            return
+        try:
+            payload = json.loads(output)
+            json.dumps(payload, allow_nan=False)
+            Draft202012Validator(schema, registry=Registry()).validate(payload)
+        except (ValueError, ValidationError, Unresolvable, RecursionError) as exc:
+            raise HarnessError(
+                "Model output did not match the AgentSpec output schema",
+                code="MODEL_OUTPUT_INVALID",
+            ) from exc
+
+    async def _stream_model(
+        self, request: ModelRequest, deadline: float
+    ) -> AsyncIterator[ModelChunk]:
+        async with aclosing(self.provider.stream(request)) as chunks:
+            while True:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise BudgetExceededError("Run timed out while waiting for the model")
+                timeout = asyncio.timeout_at(deadline)
+                try:
+                    async with timeout:
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    return
+                except TimeoutError as exc:
+                    if not timeout.expired():
+                        raise
+                    raise BudgetExceededError("Run timed out while waiting for the model") from exc
+                yield chunk
 
     async def _is_cancel_requested(self, run_state: RunState) -> bool:
         if run_state.cancel_requested:
@@ -1298,7 +1393,7 @@ class AgentRuntime:
                 )
                 raise RunCancelledError("Run cancelled during tool batch")
 
-            if deadline is not None and time.monotonic() > deadline:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
                 await self._append_unexecuted_tool_messages(
                     run_state,
                     tool_calls[idx:],
@@ -1378,6 +1473,12 @@ class AgentRuntime:
                 self._notify("approval.required", approval.to_dict())
 
                 run_state.status = RunStatus.WAITING_APPROVAL
+                run_state.resume_in_worker = False
+                if deadline is not None:
+                    run_state.execution_time_remaining = max(
+                        0.0, deadline - asyncio.get_running_loop().time()
+                    )
+                    run_state.execution_deadline_at = None
                 run_state.pending_tool_calls = tool_calls[idx:]
                 run_state.pending_approval_id = approval.approval_id
                 await self.storage.update_run(run_state, expected_version=run_state.version)
@@ -1507,11 +1608,27 @@ class AgentRuntime:
                         code="RUN_ORPHANED",
                     )
                 tool_started = time.perf_counter()
-                result: ToolResult = await self.tool_executor.execute(
-                    tool_call,
-                    context=replace(tool_context, idempotency_key=idempotency_key),
-                    allowed_tools=allowed_tools,
-                )
+                timeout = asyncio.timeout_at(deadline)
+                try:
+                    async with timeout:
+                        result: ToolResult = await self.tool_executor.execute(
+                            tool_call,
+                            context=replace(tool_context, idempotency_key=idempotency_key),
+                            allowed_tools=allowed_tools,
+                        )
+                except TimeoutError as exc:
+                    if not timeout.expired():
+                        raise
+                    await self._append_unexecuted_tool_messages(
+                        run_state, [tool_call], completed_tool_call_ids,
+                        "[底座超时] 已请求中止此工具调用，执行结果未知",
+                        metadata={"timed_out": True, "outcome_unknown": True},
+                    )
+                    await self._append_unexecuted_tool_messages(
+                        run_state, tool_calls[idx + 1:], completed_tool_call_ids,
+                        "[底座超时] 该工具调用因 run 墙钟预算耗尽未执行",
+                    )
+                    raise BudgetExceededError("Run timed out while executing a tool") from exc
                 metric_tool = tool_call.name if spec is not None else "unknown"
                 METRICS.inc(
                     "harness_tool_calls_total",
@@ -1714,7 +1831,7 @@ class AgentRuntime:
                 },
             )
 
-    def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
+    def _check_budgets(self, run_state: RunState, deadline: float) -> None:
         max_steps, max_tokens, timeout_seconds = self._resolved_budgets(run_state)
 
         if run_state.current_step >= max_steps:
@@ -1730,12 +1847,8 @@ class AgentRuntime:
                     "used_tokens": run_state.usage.total_tokens,
                 },
             )
-        elapsed = time.monotonic() - loop_start
-        if elapsed > timeout_seconds:
-            raise BudgetExceededError(
-                f"Exceeded run_timeout_seconds budget ({timeout_seconds}s)",
-                details={"elapsed_seconds": round(elapsed, 2)},
-            )
+        if asyncio.get_running_loop().time() >= deadline:
+            raise BudgetExceededError(f"Exceeded run_timeout_seconds budget ({timeout_seconds}s)")
 
     async def _save_checkpoint(self, run_state: RunState) -> None:
         ckpt = Checkpoint(

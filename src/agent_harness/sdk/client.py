@@ -248,11 +248,15 @@ class HarnessClient:
         approved: bool,
         reviewer: str = "operator",
         comment: str = "",
+        resume_async: bool = False,
     ) -> dict[str, Any]:
+        payload = {"approved": approved, "reviewer": reviewer, "comment": comment}
+        if resume_async:
+            payload["resume_async"] = True
         return self._request(
             "POST",
             f"/v1/approvals/{approval_id}/decide",
-            json={"approved": approved, "reviewer": reviewer, "comment": comment},
+            json=payload,
         )
 
 

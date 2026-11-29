@@ -122,6 +122,39 @@ class TestOpenAICompatProvider(unittest.IsolatedAsyncioTestCase):
             await client.aclose()
 
 
+    async def test_stream_rejects_malformed_tool_arguments(self) -> None:
+        event = {"choices": [{"finish_reason": "tool_calls", "delta": {
+            "tool_calls": [{"index": 0, "function": {"name": "example", "arguments": "{broken"}}],
+        }}]}
+
+        def handler(request):
+            return httpx.Response(
+                200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n",
+                headers={"Content-Type": "text/event-stream"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = OpenAICompatProvider(http_client=client, max_retries=0)
+            request = ModelRequest(messages=[Message(role=Role.USER, content="test")])
+            with self.assertRaisesRegex(ProviderError, "malformed tool arguments"):
+                async for _ in provider.stream(request):
+                    pass
+
+    async def test_stream_without_completion_marker_rejects_partial_output(self) -> None:
+        def handler(request):
+            return httpx.Response(
+                200,
+                text='data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+                headers={"Content-Type": "text/event-stream"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider = OpenAICompatProvider(http_client=client, max_retries=0)
+            request = ModelRequest(messages=[Message(role=Role.USER, content="test")])
+            with self.assertRaisesRegex(ProviderError, "ended before completion"):
+                async for _ in provider.stream(request):
+                    pass
+
     async def test_stream_retries_on_429_before_first_token(self) -> None:
         call_count = {"n": 0}
         sse_body = "\n".join(

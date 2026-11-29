@@ -145,6 +145,17 @@ class TestAgentCatalogHTTP(unittest.TestCase):
             headers={"X-Tenant-Id": "acme"},
         )
         self.assertEqual(invalid.status_code, 400)
+        for malformed in (
+            {"agent_id": "type-tools", "system_prompt": "x", "tools": "calculator"},
+            {"agent_id": "type-meta", "system_prompt": "x", "metadata": [1, 2]},
+            {"agent_id": "type-limits", "system_prompt": "x", "limits": [1]},
+        ):
+            response = self.client.post(
+                "/v1/admin/agents",
+                json={"spec": malformed},
+                headers={"X-Tenant-Id": "acme"},
+            )
+            self.assertEqual(response.status_code, 400, response.text)
 
         self.assertEqual(self.publish(_spec("ops-copilot", "1")).status_code, 201)
         self.assertEqual(self.publish(_spec("ops-copilot", "2")).status_code, 201)

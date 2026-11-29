@@ -91,6 +91,8 @@ class AgentLimits:
     def from_dict(cls, data: Mapping[str, Any] | None) -> "AgentLimits":
         if not data:
             return cls()
+        if not isinstance(data, Mapping):
+            raise AgentSpecError("AgentLimits must be an object")
         return cls(
             max_steps=data.get("max_steps"),
             max_total_tokens=data.get("max_total_tokens"),
@@ -214,17 +216,33 @@ class AgentSpec:
     def from_dict(cls, data: Mapping[str, Any]) -> "AgentSpec":
         if not isinstance(data, Mapping):
             raise AgentSpecError("AgentSpec payload must be an object")
+        tools_raw = data.get("tools") or ()
+        if isinstance(tools_raw, str) or not isinstance(
+            tools_raw, (list, tuple)
+        ):
+            raise AgentSpecError("AgentSpec.tools must be a sequence of names")
+        roles_raw = data.get("required_roles") or ()
+        if isinstance(roles_raw, str) or not isinstance(
+            roles_raw, (list, tuple)
+        ):
+            raise AgentSpecError("AgentSpec.required_roles must be a sequence")
+        metadata_raw = data.get("metadata") or {}
+        if not isinstance(metadata_raw, Mapping):
+            raise AgentSpecError("AgentSpec.metadata must be an object")
+        limits_raw = data.get("limits")
+        if limits_raw is not None and not isinstance(limits_raw, Mapping):
+            raise AgentSpecError("AgentSpec.limits must be an object")
         return cls(
             agent_id=data.get("agent_id", ""),
             version=data.get("version", "1"),
             system_prompt=data.get("system_prompt", ""),
-            tools=tuple(data.get("tools") or ()),
-            required_roles=tuple(data.get("required_roles") or ()),
+            tools=tuple(tools_raw),
+            required_roles=tuple(roles_raw),
             model=data.get("model"),
             temperature=data.get("temperature"),
-            limits=AgentLimits.from_dict(data.get("limits")),
+            limits=AgentLimits.from_dict(limits_raw),
             description=data.get("description", ""),
-            metadata=dict(data.get("metadata") or {}),
+            metadata=dict(metadata_raw),
         )
 
 

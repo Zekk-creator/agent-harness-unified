@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,8 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     StreamEvent,
+    TERMINAL_RUN_EVENTS,
+    TERMINAL_RUN_STATUSES,
     ToolCall,
     ApiKey,
     IdempotencyRecord,
@@ -163,8 +165,28 @@ class PostgresStorage(StorageBackend):
 
     async def healthcheck(self) -> bool:
         async with self._admin_acquire() as conn:
-            val = await conn.fetchval("SELECT 1")
-            return val == 1
+            schema_exists = await conn.fetchval(
+                """
+                SELECT 1
+                WHERE to_regclass('harness_schema_migrations') IS NOT NULL
+                  AND to_regclass('harness_sessions') IS NOT NULL
+                  AND to_regclass('harness_run_events') IS NOT NULL
+                """
+            )
+            if not schema_exists:
+                return False
+            latest_migration = await conn.fetchval(
+                "SELECT 1 FROM harness_schema_migrations WHERE filename = $1",
+                "021_redact_run_events.sql",
+            )
+        if latest_migration != 1:
+            return False
+        if self._app_pool is not None:
+            async with self._acquire() as conn:
+                await conn.execute(
+                    "SELECT 1 FROM harness_sessions, harness_runs, harness_run_events LIMIT 0"
+                )
+        return True
 
     async def apply_migrations(self, migrations_dir: str | Path) -> list[str]:
         """Apply only new .sql migrations, tracking filename + checksum.
@@ -175,6 +197,10 @@ class PostgresStorage(StorageBackend):
         """
         path = Path(migrations_dir)
         sql_files = sorted(path.glob("*.sql"))
+        if not sql_files:
+            raise HarnessError(
+                f"No SQL migrations found in '{path}'", code="MIGRATIONS_NOT_FOUND"
+            )
         applied: list[str] = []
         async with self._admin_acquire() as conn:
             async with conn.transaction():
@@ -854,6 +880,12 @@ class PostgresStorage(StorageBackend):
             run_meta["_tool_roles"] = list(run.tool_roles)
         if run.requester_subject:
             run_meta["_requester_subject"] = run.requester_subject
+        if run.execution_deadline_at is not None:
+            run_meta["_harness_deadline_at"] = run.execution_deadline_at
+        if run.execution_time_remaining is not None:
+            run_meta["_harness_time_remaining"] = run.execution_time_remaining
+        if run.resume_in_worker:
+            run_meta["_harness_resume_in_worker"] = True
         if run.execution_token:
             run_meta["_execution_token"] = run.execution_token
             if run.execution_started_at is not None:
@@ -1021,7 +1053,8 @@ class PostgresStorage(StorageBackend):
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState:
         now = utc_now()
         run_meta = self._encode_run_meta(run)
-        async with self._acquire() as conn:
+        terminal = run.status in TERMINAL_RUN_STATUSES
+        async with self._acquire() as conn, (conn.transaction() if terminal else nullcontext()):
             # Lease ownership is mutated only by claim/heartbeat/release. Writes
             # carry the caller's fencing token and are rejected after a reclaim.
             row = await conn.fetchrow(
@@ -1072,6 +1105,8 @@ class PostgresStorage(StorageBackend):
                         f"Optimistic lock failed for run '{run.run_id}' at expected version {expected_version}"
                     )
                 raise NotFoundError(f"Run '{run.run_id}' not found")
+            if terminal:
+                await self._append_run_event(conn, run.terminal_event())
             run.version = int(row["version"])
         run.updated_at = now
         return run
@@ -1170,17 +1205,20 @@ class PostgresStorage(StorageBackend):
         return inserted is not None
 
     async def delete_idempotency_record(
-        self, tenant_id: str, scope: str, idempotency_key: str
+        self, tenant_id: str, scope: str, idempotency_key: str, *,
+        expected_run_id: str | None = None,
     ) -> None:
         async with self._acquire() as conn:
             await conn.execute(
                 """
                 DELETE FROM harness_idempotency_keys
                 WHERE tenant_id = $1 AND scope = $2 AND idempotency_key = $3
+                  AND ($4::text IS NULL OR run_id = $4)
                 """,
                 tenant_id,
                 scope,
                 idempotency_key,
+                expected_run_id,
             )
 
     async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
@@ -1432,12 +1470,17 @@ class PostgresStorage(StorageBackend):
                            AND lease_expires_at IS NOT NULL
                            AND lease_expires_at < NOW()
                        )
+                       OR (
+                           status = 'waiting_approval'
+                           AND metadata->>'_harness_resume_in_worker' = 'true'
+                           AND (lease_expires_at IS NULL OR lease_expires_at < NOW())
+                       )
                     ORDER BY started_at ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                 )
                 UPDATE harness_runs r
-                SET status = 'running',
+                SET status = CASE WHEN r.status = 'pending' THEN 'running' ELSE r.status END,
                     lease_owner = $1,
                     lease_token = $3,
                     lease_expires_at = NOW() + ($2 * INTERVAL '1 second'),
@@ -1466,7 +1509,7 @@ class PostgresStorage(StorageBackend):
                 WHERE run_id = $1
                   AND lease_owner = $2
                   AND lease_token = $3
-                  AND status = 'running'
+                  AND status IN ('running', 'waiting_approval')
                 RETURNING run_id
                 """,
                 run_id,
@@ -1569,35 +1612,50 @@ class PostgresStorage(StorageBackend):
             )
 
     async def append_run_event(self, event: StreamEvent) -> RunEvent:
-        async with self._acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))",
-                    f"event:{event.run_id}",
-                )
-                seq = await conn.fetchval(
-                    """
-                    SELECT COALESCE(MAX(seq), 0) + 1
-                    FROM harness_run_events
-                    WHERE run_id = $1
-                    """,
-                    event.run_id,
-                )
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO harness_run_events (
-                        run_id, seq, event, step, data_json, created_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-                    RETURNING run_id, seq, event, step, data_json, created_at
-                    """,
-                    event.run_id,
-                    int(seq),
-                    event.event,
-                    event.step,
-                    json.dumps(event.data, ensure_ascii=False, default=str),
-                    event.timestamp,
-                )
+        async with self._acquire() as conn, conn.transaction():
+            return await self._append_run_event(conn, event)
+
+    async def _append_run_event(self, conn: Any, event: StreamEvent) -> RunEvent:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            f"event:{event.run_id}",
+        )
+        if event.event in TERMINAL_RUN_EVENTS:
+            existing = await conn.fetchrow(
+                """
+                SELECT run_id, seq, event, step, data_json, created_at
+                FROM harness_run_events
+                WHERE run_id = $1 AND event = ANY($2::text[])
+                ORDER BY seq DESC LIMIT 1
+                """,
+                event.run_id,
+                list(TERMINAL_RUN_EVENTS),
+            )
+            if existing is not None:
+                return self._row_to_run_event(existing)
+        seq = await conn.fetchval(
+            """
+            SELECT COALESCE(MAX(seq), 0) + 1
+            FROM harness_run_events
+            WHERE run_id = $1
+            """,
+            event.run_id,
+        )
+        row = await conn.fetchrow(
+            """
+            INSERT INTO harness_run_events (
+                run_id, seq, event, step, data_json, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+            RETURNING run_id, seq, event, step, data_json, created_at
+            """,
+            event.run_id,
+            int(seq),
+            event.event,
+            event.step,
+            json.dumps(event.persistent_data(), ensure_ascii=False, default=str),
+            event.timestamp,
+        )
         return self._row_to_run_event(row)
 
     async def list_run_events(
@@ -1942,7 +2000,7 @@ class PostgresStorage(StorageBackend):
         return len(rows)
 
     async def decide_approval(
-        self, approval_id: str, decision: ApprovalDecision
+        self, approval_id: str, decision: ApprovalDecision, *, resume_async: bool = False
     ) -> ApprovalRequest:
         new_status = (
             ApprovalStatus.APPROVED.value
@@ -1994,6 +2052,23 @@ class PostgresStorage(StorageBackend):
                     )
                     expired = True
                 else:
+                    if resume_async:
+                        queued = await conn.fetchval(
+                            """
+                            UPDATE harness_runs
+                            SET metadata = jsonb_set(metadata, '{_harness_resume_in_worker}', 'true'),
+                                version = version + 1, updated_at = NOW()
+                            WHERE run_id = $1 AND status = 'waiting_approval'
+                              AND metadata->>'_pending_approval_id' = $2
+                              AND metadata->>'_execution_token' IS NULL
+                              AND NOT cancel_requested
+                            RETURNING run_id
+                            """,
+                            existing.run_id,
+                            approval_id,
+                        )
+                        if queued is None:
+                            raise ConcurrencyConflictError("Run cannot be queued for approval resume")
                     row = await conn.fetchrow(
                         """
                         UPDATE harness_approvals
@@ -2120,6 +2195,9 @@ class PostgresStorage(StorageBackend):
             else None
         )
         requester_subject = str(meta.pop("_requester_subject", "") or "")
+        execution_deadline_at = meta.pop("_harness_deadline_at", None)
+        execution_time_remaining = meta.pop("_harness_time_remaining", None)
+        resume_in_worker = meta.pop("_harness_resume_in_worker", False)
         execution_token = meta.pop("_execution_token", None)
         execution_started_raw = meta.pop("_execution_started_at", None)
         execution_started = (
@@ -2153,6 +2231,9 @@ class PostgresStorage(StorageBackend):
             lease_token=row["lease_token"],
             execution_token=execution_token,
             execution_started_at=execution_started,
+            execution_deadline_at=execution_deadline_at,
+            execution_time_remaining=execution_time_remaining,
+            resume_in_worker=resume_in_worker is True,
             attempts=int(row["attempts"]),
             budget=dict(budget) if isinstance(budget, dict) else None,
             tool_roles=tool_roles,

@@ -10,6 +10,7 @@ import asyncio
 import os
 from datetime import timedelta
 import unittest
+from unittest.mock import patch
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -87,6 +88,55 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
             finally:
                 await admin.close()
+
+    async def test_terminal_event_and_run_state_commit_together(self) -> None:
+        session = await self.storage.create_session(Session())
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        run.status = RunStatus.COMPLETED
+        run.final_output = "[EMAIL_1]"
+        with patch.object(self.storage, "_append_run_event", side_effect=OSError("event write")):
+            with self.assertRaises(OSError):
+                await self.storage.update_run(run, expected_version=run.version)
+        self.assertEqual((await self.storage.get_run(run.run_id)).status, RunStatus.RUNNING)
+        self.assertEqual(await self.storage.list_run_events(run.run_id), [])
+
+        await self.storage.update_run(run, expected_version=run.version)
+        events = await self.storage.list_run_events(run.run_id)
+        self.assertEqual([event.event for event in events], ["run.completed"])
+        self.assertNotIn("output", events[0].data)
+
+    async def test_approval_can_be_claimed_and_reclaimed_by_worker(self) -> None:
+        session = await self.storage.create_session(Session())
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.WAITING_APPROVAL)
+        )
+        approval = await self.storage.create_approval(ApprovalRequest(
+            run_id=run.run_id, session_id=session.session_id,
+            tool_call_id="test-call", tool_name="write",
+            step=1, arguments={}, risk_level=RiskLevel.HIGH,
+        ))
+        run.pending_approval_id = approval.approval_id
+        await self.storage.update_run(run, expected_version=run.version)
+        self.assertIsNone(await self.storage.claim_pending_run("worker-a", 30))
+        await self.storage.decide_approval(
+            approval.approval_id, ApprovalDecision(approved=True), resume_async=True
+        )
+        first = await self.storage.claim_pending_run("worker-a", 30)
+        self.assertEqual(first.status, RunStatus.WAITING_APPROVAL)
+        self.assertTrue(first.resume_in_worker)
+        self.assertTrue(await self.storage.renew_run_lease(run.run_id, "worker-a", first.lease_token, 30))
+        self.assertIsNone(await self.storage.claim_pending_run("worker-b", 30))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE harness_runs SET lease_expires_at = NOW() - INTERVAL '1 second' WHERE run_id = $1",
+                run.run_id,
+            )
+        second = await self.storage.claim_pending_run("worker-b", 30)
+        self.assertNotEqual(first.lease_token, second.lease_token)
+        with self.assertRaises(ConcurrencyConflictError):
+            await self.storage.update_run(first, expected_version=first.version)
 
     async def test_concurrent_message_sequence_is_unique(self) -> None:
         session = await self.storage.create_session(Session(title="pg-concurrency"))

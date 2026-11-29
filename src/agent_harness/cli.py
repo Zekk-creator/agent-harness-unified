@@ -503,11 +503,18 @@ def run(
                 if agent_id:
                     try:
                         registry = await container.agent_catalog.load()
-                        spec = registry.get(agent_id, agent_version)
                         grants = await container.storage.list_tenant_agent_grants(
                             tenant
                         )
                         policy = TenantAgentPolicy.from_grants(grants)
+                        selected_version = agent_version
+                        if selected_version is None:
+                            visible = policy.visible_versions(
+                                agent_id, [spec.version for spec in registry.versions(agent_id)]
+                            )
+                            if visible:
+                                selected_version = visible[-1]
+                        spec = registry.get(agent_id, selected_version)
                         if not policy.is_allowed(spec.agent_id, spec.version):
                             raise click.ClickException(
                                 f"Agent '{spec.agent_id}@{spec.version}' is not "
@@ -517,6 +524,7 @@ def run(
                             spec,
                             tool_registry=container.tool_registry,
                             session_roles=roles or ("user",),
+                            default_model=container.provider.default_model,
                         )
                     except HarnessError as exc:
                         raise click.ClickException(exc.message) from exc

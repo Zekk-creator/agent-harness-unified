@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import time
+from dataclasses import replace
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
@@ -46,10 +47,13 @@ from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalStatus,
     IdempotencyRecord,
+    RunEvent,
     RunState,
     RunStatus,
     Session,
     StreamEvent,
+    TERMINAL_RUN_EVENTS,
+    TERMINAL_RUN_STATUSES,
     new_id,
     utc_now,
 )
@@ -106,18 +110,17 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         finally:
             await app_container.shutdown()
 
+    production = (app_container.settings.env or "").lower() == "production"
     app = FastAPI(
         title="Agent Harness Runtime API",
         version="0.1.0",
         description="Application-level AI Agent Runtime with OpenAI-compatible protocol and PostgreSQL persistence.",
         lifespan=lifespan,
+        docs_url=None if production else "/docs",
+        redoc_url=None if production else "/redoc",
+        openapi_url=None if production else "/openapi.json",
     )
     app.state.container = app_container
-    if (app_container.settings.env or "").lower() == "production":
-        # Do not expose the full admin/API schema by default in production.
-        app.docs_url = None
-        app.redoc_url = None
-        app.openapi_url = None
     jwt_verifier = (
         JWTVerifier(app_container.settings.jwt)
         if app_container.settings.jwt.enabled
@@ -397,7 +400,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         # A previous attempt crashed before creating the run. Reclaim the key
         # instead of returning a permanent 404.
         await app_container.storage.delete_idempotency_record(
-            record.tenant_id, record.scope, record.idempotency_key
+            record.tenant_id, record.scope, record.idempotency_key, expected_run_id=record.run_id
         )
         return None
 
@@ -413,7 +416,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         try:
             if await app_container.storage.get_run(run_id) is None:
                 await app_container.storage.delete_idempotency_record(
-                    session.tenant_id, "run.create", key
+                    session.tenant_id, "run.create", key, expected_run_id=run_id
                 )
         except Exception:
             logger.warning(
@@ -423,7 +426,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
 
     async def persist_lifecycle_event(event: StreamEvent) -> None:
-        if event.event == "token.delta":
+        if event.event == "token.delta" or event.event in TERMINAL_RUN_EVENTS:
             return
         try:
             await app_container.storage.append_run_event(event)
@@ -834,7 +837,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.get("/readyz")
     async def readyz() -> dict[str, Any]:
-        db_ok = await app_container.storage.healthcheck()
+        try:
+            db_ok = await app_container.storage.healthcheck()
+        except Exception:
+            logger.warning("storage readiness check failed", exc_info=True)
+            db_ok = False
         if not db_ok:
             raise HTTPException(status_code=503, detail="Storage backend not ready")
         return {
@@ -1049,8 +1056,14 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         if agent_id:
             registry = await app_container.agent_catalog.load()
-            spec = registry.get(agent_id, agent_version)
             policy = await tenant_agent_policy(session_tenant)
+            if agent_version is None:
+                visible = policy.visible_versions(
+                    agent_id, [spec.version for spec in registry.versions(agent_id)]
+                )
+                if visible:
+                    agent_version = visible[-1]
+            spec = registry.get(agent_id, agent_version)
             if not policy.is_allowed(spec.agent_id, spec.version):
                 raise AgentSpecTenantDeniedError(
                     f"AgentSpec '{spec.agent_id}@{spec.version}' is not allowed for "
@@ -1065,6 +1078,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 spec,
                 tool_registry=app_container.tool_registry,
                 session_roles=user_roles,
+                default_model=app_container.provider.default_model,
             )
             # Binding an AgentSpec: prompt/tools/model come from the pinned spec.
             session_fields = resolved.session_fields()
@@ -1177,7 +1191,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
-        await enforce_run_quota(session.tenant_id)
         req = req.model_copy(
             update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
         )
@@ -1188,6 +1201,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return rendered.to_dict()
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
+            await enforce_run_quota(session.tenant_id)
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
@@ -1213,7 +1227,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
-        await enforce_run_quota(session.tenant_id)
         req = req.model_copy(
             update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
         )
@@ -1233,6 +1246,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return rendered.to_dict()
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
+            await enforce_run_quota(session.tenant_id)
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
@@ -1257,7 +1271,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
-        await enforce_run_quota(session.tenant_id)
         req = req.model_copy(
             update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
         )
@@ -1279,6 +1292,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
+            await enforce_run_quota(session.tenant_id)
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
             raise
@@ -1373,7 +1387,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
         if (
             run_state.status == RunStatus.WAITING_APPROVAL
-            and run_state.execution_token
+            and (run_state.execution_token or (run_state.resume_in_worker and run_state.lease_token))
         ):
             # A resume is already executing this run; let the engine observe the
             # sticky cancel flag and append its own tool placeholders.
@@ -1415,6 +1429,39 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         latest = await app_container.storage.get_run(run_id)
         return (latest or run_state).to_dict()
 
+    async def read_run_events(
+        run_state: RunState, *, tenant_id: str | None, after_seq: int, limit: int,
+    ) -> list[RunEvent]:
+        storage = app_container.storage
+        events = await storage.list_run_events(
+            run_state.run_id, after_seq=after_seq, limit=limit, tenant_id=tenant_id
+        )
+        if (
+            run_state.status in TERMINAL_RUN_STATUSES
+            and len(events) < limit
+            and not any(event.event in TERMINAL_RUN_EVENTS for event in events)
+        ):
+            # Bulk maintenance and old deployments may have finalized without
+            # recording a terminal event. This insert is idempotent under the
+            # same per-run lock used for regular events.
+            terminal = await storage.append_run_event(run_state.terminal_event())
+            cursor = events[-1].seq if events else after_seq
+            if terminal.seq > cursor:
+                events.extend(await storage.list_run_events(
+                    run_state.run_id, after_seq=cursor, limit=limit - len(events),
+                    tenant_id=tenant_id,
+                ))
+        if any(event.event == "run.completed" for event in events):
+            if run_state.status not in TERMINAL_RUN_STATUSES:
+                run_state = await storage.get_run(run_state.run_id, tenant_id=tenant_id) or run_state
+            rendered = await app_container.runtime.render_run_state(run_state)
+            events = [
+                replace(event, data={**event.data, "output": rendered.final_output})
+                if event.event == "run.completed" else event
+                for event in events
+            ]
+        return events
+
     @app.get("/v1/runs/{run_id}/events")
     async def list_run_events(
         run_id: str,
@@ -1423,15 +1470,16 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         limit: int = Query(200, ge=1, le=1000),
     ) -> dict[str, Any]:
         run_state = await get_run_for_request(run_id, request)
-        events = await app_container.storage.list_run_events(
-            run_id,
-            after_seq=after_seq,
-            limit=limit,
-            tenant_id=request_tenant(request),
+        events = await read_run_events(
+            run_state, tenant_id=request_tenant(request), after_seq=after_seq, limit=limit
+        )
+        status = next(
+            (event.event.removeprefix("run.") for event in events if event.event in TERMINAL_RUN_EVENTS),
+            run_state.status.value,
         )
         return {
             "run_id": run_id,
-            "run_status": run_state.status.value,
+            "run_status": status,
             "events": [event.to_dict() for event in events],
         }
 
@@ -1451,68 +1499,30 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
         async def event_stream() -> AsyncIterator[str]:
             cursor = after_seq
-            idle_seconds = 0.0
+            last_activity = time.monotonic()
+            limit = 500
             while True:
                 with tenant_context(tenant):
-                    events = await app_container.storage.list_run_events(
-                        run_id,
-                        after_seq=cursor,
-                        limit=500,
-                        tenant_id=tenant,
+                    current = await app_container.storage.get_run(run_id, tenant_id=tenant)
+                    if current is None:
+                        return
+                    events = await read_run_events(
+                        current, tenant_id=tenant, after_seq=cursor, limit=limit
                     )
-                    for event in events:
-                        cursor = event.seq
-                        yield event.to_sse()
-                    current = await app_container.storage.get_run(
-                        run_id, tenant_id=tenant
-                    )
-                if current is None:
+                for event in events:
+                    cursor = event.seq
+                    yield event.to_sse()
+                    if event.event in TERMINAL_RUN_EVENTS:
+                        return
+                if len(events) == limit:
+                    continue
+                if current.status in TERMINAL_RUN_STATUSES:
                     return
-                if current.status in {
-                    RunStatus.COMPLETED,
-                    RunStatus.FAILED,
-                    RunStatus.CANCELLED,
-                }:
-                    if events:
-                        await asyncio.sleep(0.2)
-                        continue
-                    # The worker may have committed the terminal run state just
-                    # before appending its last event; fetch once more.
-                    with tenant_context(tenant):
-                        late_events = await app_container.storage.list_run_events(
-                            run_id,
-                            after_seq=cursor,
-                            limit=500,
-                            tenant_id=tenant,
-                        )
-                    for event in late_events:
-                        cursor = event.seq
-                        yield event.to_sse()
-                    if late_events:
-                        continue
-                    if cursor == after_seq:
-                        # Sync runs do not have a persisted worker event log;
-                        # still give the subscriber a terminal event.
-                        with tenant_context(tenant):
-                            rendered = await app_container.runtime.render_run_state(
-                                current
-                            )
-                        terminal = StreamEvent(
-                            event=f"run.{current.status.value}",
-                            run_id=run_id,
-                            step=current.current_step,
-                            data={
-                                "output": rendered.final_output,
-                                "error_code": current.error_code,
-                                "error_message": current.error_message,
-                            },
-                        )
-                        yield terminal.to_sse()
-                    return
-                idle_seconds += 0.5
-                if idle_seconds >= 15:
+                if events:
+                    last_activity = time.monotonic()
+                elif time.monotonic() - last_activity >= 15:
                     yield ": keep-alive\n\n"
-                    idle_seconds = 0
+                    last_activity = time.monotonic()
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(
@@ -1597,6 +1607,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 reviewer=reviewer,
                 comment=req.comment,
             ),
+            resume_async=req.resume_async,
         )
         METRICS.inc(
             "harness_approvals_total", {"status": updated.status.value}

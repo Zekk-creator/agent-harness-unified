@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 from fastapi.testclient import TestClient
 
 from agent_harness.config import HarnessSettings
 from agent_harness.core.tenant_context import current_tenant
-from agent_harness.core.types import IdempotencyRecord
+from agent_harness.core.types import IdempotencyRecord, TenantQuota
 from agent_harness.providers.base import ModelResponse
 from agent_harness.providers.mock import MockProvider
 from agent_harness.server.app import create_app
@@ -58,6 +59,26 @@ class TestIdempotencyHTTP(unittest.TestCase):
             headers=headers if headers is not None else self.headers,
             json=payload,
         )
+
+    def test_existing_async_run_replays_when_concurrency_quota_is_full(self) -> None:
+        asyncio.run(self.storage.set_tenant_quota(TenantQuota(
+            tenant_id="default", max_concurrent_runs=1,
+        )))
+        payload = {"session_id": self.session["session_id"], "input": "go"}
+        path = "/v1/runs/async"
+        first = self.client.post(path, headers=self.headers, json=payload)
+        retry = self.client.post(path, headers=self.headers, json=payload)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertEqual(retry.status_code, 202, retry.text)
+        self.assertEqual(first.json()["run_id"], retry.json()["run_id"])
+
+        conflict = self.client.post(path, headers=self.headers, json={**payload, "input": "different"})
+        self.assertEqual(conflict.status_code, 409)
+        denied = self.client.post(path, headers={"Idempotency-Key": "new-key"}, json=payload)
+        self.assertEqual(denied.status_code, 429)
+        self.assertIsNone(asyncio.run(
+            self.storage.get_idempotency_record("default", "run.create", "new-key")
+        ))
 
     def test_same_key_and_payload_reuses_run(self) -> None:
         self.provider.enqueue(ModelResponse(content="ok", finish_reason="stop"))

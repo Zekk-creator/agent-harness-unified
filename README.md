@@ -62,7 +62,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–020（015 fencing，016 快照，017 白名单，018 DB 目录，019 事件，020 审批主体）；
+├── migrations/                  # 001–021（021 清理事件中历史输出和工具错误详情）；
 │                                # 另有 harness_schema_migrations 由 migrate 自动创建/校验
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
@@ -159,13 +159,14 @@ curl -X POST http://localhost:8000/v1/sessions \
   -d '{"agent_id":"ops-copilot","agent_version":"1","user_roles":["ops"]}'
 ```
 
-- `agent_version` 省略时使用最后注册的版本；会话随后固定该版本和解析后的快照；
-- provider 仍由部署的 `HARNESS_PROVIDER` 决定，spec 只声明 model id；
+- `agent_version` 省略时使用租户可见的最后注册版本；会话随后固定该版本和解析后的快照；
+- provider 仍由部署的 `HARNESS_PROVIDER` 决定，spec 可以声明 model id，省略时新会话固定创建当时的部署默认模型；
 - 绑定 AgentSpec 的会话，prompt/tools/model/temperature/limits 来自 spec；请求级
   `model`/`temperature` 覆盖会返回 `AGENT_SPEC_OVERRIDE_DENIED`；
 - `tools` 必须是运行中 registry 已注册的工具，否则会话创建失败；
 - `required_roles` 是 any-of，按调用方角色校验；
 - spec 预算只能收紧平台上限，运行时取两者最小值；
+- 可选 `output_schema` 接受 JSON Schema Draft 2020-12。底座在完成前校验最终答复，不合格的输出返回 `MODEL_OUTPUT_INVALID`。业务提示词仍需说明输出格式。
 - 未带 `agent_id` 的会话保持旧的 inline prompt/tools 行为；
 - CLI 也可直接绑定：`harness run --agent ops-copilot --role ops "计算 2+2"`；
 - 完整示例见 `examples/agents/`。
@@ -353,6 +354,9 @@ curl -X POST http://localhost:8000/v1/runs/async \
 - 异步 run 通过 `GET /v1/runs/{run_id}` 轮询，不提供 SSE（同步/流式接口不受影响）；
 - `HARNESS_WORKER_POLL_INTERVAL`（默认 0.5s）、`HARNESS_WORKER_LEASE_SECONDS`（默认 300s）。
 
+终态事件与常规 Run 终态写入同一事务。完成事件的正文由授权后的读取接口从 Run 结果生成。
+迁移 021 会清理旧事件中重复存放的正文和工具错误详情。
+
 ## API 幂等
 
 `POST /v1/runs` 和 `POST /v1/runs/stream` 支持：
@@ -368,6 +372,8 @@ Idempotency-Key: <client-generated-key>
 - 同 key 仍执行中 → `409 IDEMPOTENCY_IN_PROGRESS`，客户端应稍后重试；
 - 抢占后 run 未创建且超过 `HARNESS_IDEMPOTENCY_ORPHAN_SECONDS` → 自动回收并重新创建；
 - key 长度上限 200。
+
+已有幂等记录在 Run 配额检查前处理，普通请求限流仍在 HTTP 中间件生效。
 
 ## Run 取消与租户配额
 
@@ -550,6 +556,9 @@ Authorization: Bearer {HARNESS_KMS_TOKEN}
 - `approver`（`HARNESS_APPROVAL_APPROVER_ROLE`）和 `admin` 可跨用户读取/处理审批；
 - 审批列表在读取时按当前租户惰性过期/升级（有 `limit`），维护任务全局周期处理；
   外部邮件/IM 通知尚未接入。
+
+审批接口可传 `resume_async: true`，在同一事务记录审批决定并让 Worker 恢复原 Run。
+部署需要有 Worker 消费。审批等待期间暂停运行时限，恢复时沿用剩余预算。
 
 ## 认证与租户隔离
 

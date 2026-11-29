@@ -13,6 +13,7 @@ from pathlib import Path
 import asyncpg
 
 from agent_harness.core.errors import HarnessError
+from agent_harness.core.types import RunState, RunStatus, Session
 from agent_harness.storage.postgres import PostgresStorage
 
 DEFAULT_DSN = "postgresql://postgres:postgres@localhost:5433/postgres"
@@ -53,10 +54,19 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
             finally:
                 await admin.close()
 
+    async def test_missing_migrations_never_reports_ready(self) -> None:
+        self.assertFalse(await self.storage.healthcheck())
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(HarnessError) as raised:
+                await self.storage.apply_migrations(empty)
+        self.assertEqual(raised.exception.code, "MIGRATIONS_NOT_FOUND")
+        await self.storage.apply_migrations(MIGRATIONS_DIR)
+        self.assertTrue(await self.storage.healthcheck())
+
     async def test_migrations_are_applied_once_and_tracked(self) -> None:
         first = await self.storage.apply_migrations(MIGRATIONS_DIR)
         second = await self.storage.apply_migrations(MIGRATIONS_DIR)
-        self.assertEqual(len(first), 20)
+        self.assertEqual(len(first), 21)
         self.assertEqual(second, [])
         self.assertIn("014_rls_tenant_isolation.sql", first)
         self.assertIn("015_run_lease_token.sql", first)
@@ -86,12 +96,45 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(policies, 15)
         self.assertEqual(rls_tables, 15)
 
+    async def test_upgrade_removes_output_and_error_copies_from_legacy_events(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            old_migrations = Path(temporary)
+            for source in sorted(MIGRATIONS_DIR.glob("*.sql"))[:20]:
+                shutil.copyfile(source, old_migrations / source.name)
+            await self.storage.apply_migrations(old_migrations)
+
+        session = await self.storage.create_session(Session())
+        run = await self.storage.create_run(RunState(
+            session_id=session.session_id, status=RunStatus.COMPLETED,
+            final_output="[EMAIL_1]",
+        ))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO harness_run_events (run_id, seq, event, step, data_json)
+                VALUES ($1, 1, 'tool.completed', 1, $2::jsonb),
+                       ($1, 2, 'run.completed', 2, $3::jsonb)
+                """,
+                run.run_id,
+                '{"error":"sample@example.invalid","ok":false}',
+                '{"output":"sample@example.invalid","usage":{"total_tokens":42}}',
+            )
+        self.assertFalse(await self.storage.healthcheck())
+        self.assertEqual(await self.storage.apply_migrations(MIGRATIONS_DIR), [
+            "021_redact_run_events.sql",
+        ])
+        events = await self.storage.list_run_events(run.run_id)
+        self.assertEqual(events[0].data, {"ok": False})
+        self.assertEqual(events[1].data, {"usage": {"total_tokens": 42}})
+        self.assertEqual((await self.storage.get_run(run.run_id)).final_output, "[EMAIL_1]")
+        self.assertTrue(await self.storage.healthcheck())
+
     async def test_changed_applied_migration_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "migrations"
             shutil.copytree(MIGRATIONS_DIR, target)
             first = await self.storage.apply_migrations(target)
-            self.assertEqual(len(first), 20)
+            self.assertEqual(len(first), 21)
             (target / "018_agent_spec_catalog.sql").write_text(
                 "SELECT 1;\n", encoding="utf-8"
             )

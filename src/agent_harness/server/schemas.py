@@ -31,6 +31,7 @@ class CreateRunRequest(BaseModel):
 
 class DecideApprovalRequest(BaseModel):
     approved: bool
+    resume_async: bool = False
     reviewer: str = Field(default="operator", max_length=256)
     comment: str = Field(default="", max_length=4_000)
 

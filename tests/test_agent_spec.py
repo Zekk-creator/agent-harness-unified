@@ -145,6 +145,30 @@ class TestBudgetCaps(unittest.TestCase):
         self.assertEqual(raised.exception.details["max_steps"], 2)
 
 
+class TestAgentSpecOutputContract(unittest.TestCase):
+    def test_valid_output_schema_is_serialized_and_validated(self) -> None:
+        spec = AgentSpec(
+            agent_id="typed-output",
+            system_prompt="Return JSON.",
+            output_schema={
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            },
+        )
+        restored = AgentSpec.from_dict(spec.to_dict())
+        self.assertEqual(restored.output_schema, spec.output_schema)
+
+    def test_invalid_output_schema_is_rejected_early(self) -> None:
+        with self.assertRaises(AgentSpecError):
+            AgentSpec(
+                agent_id="bad-output",
+                system_prompt="Return JSON.",
+                output_schema={"type": "nonsense"},
+            )
+
+
 class TestAgentSpecHTTP(unittest.TestCase):
     def setUp(self) -> None:
         self.provider = MockProvider()
@@ -167,6 +191,31 @@ class TestAgentSpecHTTP(unittest.TestCase):
         body = {"user_roles": ["ops"]}
         body.update(payload)
         return self.client.post("/v1/sessions", json=body)
+
+    def test_session_pins_default_model_and_checks_output_contract(self) -> None:
+        self.registry.register(_spec(
+            version="3", model=None, output_schema={
+                "type": "object", "properties": {"answer": {"type": "string"}},
+                "required": ["answer"], "additionalProperties": False,
+            },
+        ))
+        session = self.create_session(agent_id="ops-copilot", agent_version="3").json()
+        original_model = self.provider.default_model
+        self.provider.default_model = "upgraded-model"
+
+        for content, status, error in [
+            ("plain text", "failed", "MODEL_OUTPUT_INVALID"),
+            ('{"answer":42}', "failed", "MODEL_OUTPUT_INVALID"),
+            ('{"answer":"valid"}', "completed", None),
+        ]:
+            self.provider.enqueue(ModelResponse(content=content))
+            response = self.client.post("/v1/runs", json={
+                "session_id": session["session_id"], "input": "go",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["status"], status)
+            self.assertEqual(response.json()["error_code"], error)
+            self.assertEqual(self.provider.recorded_requests[-1].model, original_model)
 
     def test_session_pins_spec_and_run_uses_its_model(self) -> None:
         response = self.create_session(agent_id="ops-copilot", agent_version="1")

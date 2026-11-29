@@ -38,6 +38,10 @@ class RunStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+TERMINAL_RUN_STATUSES = frozenset({RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED})
+TERMINAL_RUN_EVENTS = frozenset(f"run.{status.value}" for status in TERMINAL_RUN_STATUSES)
+
+
 class RiskLevel(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
@@ -454,6 +458,9 @@ class RunState:
     # 通过 run metadata 的内部字段持久化。
     execution_token: str | None = None
     execution_started_at: datetime | None = None
+    execution_deadline_at: float | None = None
+    execution_time_remaining: float | None = None
+    resume_in_worker: bool = False
     attempts: int = 0
     # 来自 AgentSpec 的预算覆盖；None 表示继承平台设置，运行时会取更小值。
     budget: dict[str, float] | None = None
@@ -466,6 +473,24 @@ class RunState:
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
     completed_at: datetime | None = None
+
+    def terminal_event(self) -> StreamEvent:
+        """Build the persistent terminal event. The authorized API renders output."""
+        if self.status not in TERMINAL_RUN_STATUSES:
+            raise ValueError("Run is still active")
+        if self.status == RunStatus.COMPLETED:
+            data = {"usage": self.usage.to_dict()}
+        elif self.status == RunStatus.CANCELLED:
+            data = {"reason": self.error_message, "usage": self.usage.to_dict()}
+        else:
+            data = {"error_code": self.error_code, "error_message": self.error_message}
+        return StreamEvent(
+            event=f"run.{self.status.value}",
+            run_id=self.run_id,
+            step=self.current_step,
+            data=data,
+            timestamp=self.completed_at or self.updated_at,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -586,6 +611,11 @@ class StreamEvent:
     step: int
     data: dict[str, Any] = field(default_factory=dict)
     timestamp: datetime = field(default_factory=utc_now)
+
+    def persistent_data(self) -> dict[str, Any]:
+        if self.event == "run.completed":
+            return {key: value for key, value in self.data.items() if key != "output"}
+        return self.data
 
     def to_sse(self) -> str:
         payload = {

@@ -156,7 +156,7 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def decide_approval(
-        self, approval_id: str, decision: ApprovalDecision
+        self, approval_id: str, decision: ApprovalDecision, *, resume_async: bool = False
     ) -> ApprovalRequest: ...
 
     # --- Traces ---
@@ -243,7 +243,8 @@ class StorageBackend(ABC):
 
     @abstractmethod
     async def delete_idempotency_record(
-        self, tenant_id: str, scope: str, idempotency_key: str
+        self, tenant_id: str, scope: str, idempotency_key: str, *,
+        expected_run_id: str | None = None,
     ) -> None: ...
 
     # --- Tenant quotas / usage / rate limiting ---

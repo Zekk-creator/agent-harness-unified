@@ -247,6 +247,23 @@ class TestTenantAgentHTTP(unittest.TestCase):
         )
         self.assertEqual(no_policy.status_code, 201)
 
+    def test_default_session_version_uses_latest_tenant_visible_version(self) -> None:
+        visible = self.client.post(
+            "/v1/sessions",
+            json={"agent_id": "ops-copilot", "user_roles": ["ops"]},
+            headers={"X-Tenant-Id": "acme"},
+        )
+        self.assertEqual(visible.status_code, 201, visible.text)
+        self.assertEqual(visible.json()["agent_version"], "1")
+
+        denied = self.client.post(
+            "/v1/sessions",
+            json={"agent_id": "ops-copilot", "user_roles": ["ops"]},
+            headers={"X-Tenant-Id": "globex"},
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["error"]["code"], "AGENT_SPEC_TENANT_DENIED")
+
     def test_session_agent_snapshot_endpoint(self) -> None:
         created = self.client.post(
             "/v1/sessions",

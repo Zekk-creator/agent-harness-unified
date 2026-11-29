@@ -25,6 +25,8 @@ from agent_harness.core.types import (
     RunStatus,
     Session,
     StreamEvent,
+    TERMINAL_RUN_EVENTS,
+    TERMINAL_RUN_STATUSES,
     ApiKey,
     IdempotencyRecord,
     TenantQuota,
@@ -526,6 +528,8 @@ class InMemoryStorage(StorageBackend):
             updated.attempts = existing.attempts
             updated.version = existing.version + 1
             updated.updated_at = utc_now()
+            if updated.status in TERMINAL_RUN_STATUSES:
+                self._append_run_event(updated.terminal_event())
             self._runs[updated.run_id] = updated
             return copy.deepcopy(updated)
 
@@ -580,10 +584,14 @@ class InMemoryStorage(StorageBackend):
             return True
 
     async def delete_idempotency_record(
-        self, tenant_id: str, scope: str, idempotency_key: str
+        self, tenant_id: str, scope: str, idempotency_key: str, *,
+        expected_run_id: str | None = None,
     ) -> None:
         async with self._lock:
-            self._idempotency.pop((tenant_id, scope, idempotency_key), None)
+            key = (tenant_id, scope, idempotency_key)
+            record = self._idempotency.get(key)
+            if record and (expected_run_id is None or record.run_id == expected_run_id):
+                del self._idempotency[key]
 
     async def get_tenant_quota(self, tenant_id: str) -> TenantQuota | None:
         async with self._lock:
@@ -747,11 +755,17 @@ class InMemoryStorage(StorageBackend):
                     and run.lease_expires_at is not None
                     and run.lease_expires_at < now
                 )
+                or (
+                    run.status == RunStatus.WAITING_APPROVAL
+                    and run.resume_in_worker
+                    and (run.lease_expires_at is None or run.lease_expires_at < now)
+                )
             ]
             if not candidates:
                 return None
             run = min(candidates, key=lambda item: item.started_at)
-            run.status = RunStatus.RUNNING
+            if run.status == RunStatus.PENDING:
+                run.status = RunStatus.RUNNING
             run.lease_owner = worker_id
             run.lease_expires_at = now + timedelta(seconds=lease_seconds)
             run.lease_token = new_id("lease")
@@ -767,7 +781,7 @@ class InMemoryStorage(StorageBackend):
             run = self._runs.get(run_id)
             if (
                 run is None
-                or run.status != RunStatus.RUNNING
+                or run.status not in {RunStatus.RUNNING, RunStatus.WAITING_APPROVAL}
                 or run.lease_owner != worker_id
                 or run.lease_token != lease_token
             ):
@@ -847,17 +861,27 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             if event.run_id not in self._runs:
                 raise NotFoundError(f"Run '{event.run_id}' not found")
-            events = self._run_events.setdefault(event.run_id, [])
-            stored = RunEvent(
-                run_id=event.run_id,
-                seq=len(events) + 1,
-                event=event.event,
-                step=event.step,
-                data=copy.deepcopy(event.data),
-                created_at=event.timestamp,
+            return self._append_run_event(event)
+
+    def _append_run_event(self, event: StreamEvent) -> RunEvent:
+        events = self._run_events.setdefault(event.run_id, [])
+        if event.event in TERMINAL_RUN_EVENTS:
+            existing = next(
+                (stored for stored in reversed(events) if stored.event in TERMINAL_RUN_EVENTS),
+                None,
             )
-            events.append(stored)
-            return copy.deepcopy(stored)
+            if existing is not None:
+                return copy.deepcopy(existing)
+        stored = RunEvent(
+            run_id=event.run_id,
+            seq=len(events) + 1,
+            event=event.event,
+            step=event.step,
+            data=copy.deepcopy(event.persistent_data()),
+            created_at=event.timestamp,
+        )
+        events.append(stored)
+        return copy.deepcopy(stored)
 
     async def list_run_events(
         self,
@@ -1039,7 +1063,7 @@ class InMemoryStorage(StorageBackend):
         run.pending_tool_calls = []
 
     async def decide_approval(
-        self, approval_id: str, decision: ApprovalDecision
+        self, approval_id: str, decision: ApprovalDecision, *, resume_async: bool = False
     ) -> ApprovalRequest:
         async with self._lock:
             item = self._approvals.get(approval_id)
@@ -1063,6 +1087,17 @@ class InMemoryStorage(StorageBackend):
                 raise ConcurrencyConflictError(
                     f"Approval '{approval_id}' already decided with status '{item.status.value}'"
                 )
+            if resume_async:
+                run = self._runs.get(item.run_id)
+                if (
+                    run is None or run.status != RunStatus.WAITING_APPROVAL
+                    or run.pending_approval_id != approval_id or run.execution_token
+                    or run.cancel_requested
+                ):
+                    raise ConcurrencyConflictError("Run cannot be queued for approval resume")
+                run.resume_in_worker = True
+                run.version += 1
+                run.updated_at = now
             item.status = ApprovalStatus.APPROVED if decision.approved else ApprovalStatus.REJECTED
             item.reviewer = decision.reviewer
             item.review_comment = decision.comment

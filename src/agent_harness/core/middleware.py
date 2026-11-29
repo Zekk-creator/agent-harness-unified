@@ -149,6 +149,8 @@ class PIIRedactionMiddleware(Middleware):
         self, ctx: MiddlewareContext, tool_call: ToolCall, result: ToolResult
     ) -> ToolResult:
         result.output = self.sanitize_text(result.output, ctx.pii_vault)
+        if result.error:
+            result.error = self.sanitize_text(result.error, ctx.pii_vault)
         return result
 
 

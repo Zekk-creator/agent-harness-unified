@@ -12,10 +12,11 @@
 - **API 幂等**：`POST /v1/runs` / `/v1/runs/stream` 支持 `Idempotency-Key`，
   同 key 同 payload 复用同一个 run，terminal 流会 replay 事件；不同 payload 返回 `409`。
 - **后台 Worker**：`POST /v1/runs/async` 只入队，worker 通过 DB 租约抢占 `PENDING` run，
-  API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收。
+  API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收，claim 轮换 fencing token，
+  旧 worker 无法覆盖新 owner 的 run 状态。
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
-- **可靠性**：worker 租约 heartbeat、幂等/限流记录后台清理、审批后台过期、
-  审批创建/决策 Webhook 通知（best-effort）。
+- **可靠性**：worker 租约 heartbeat/fencing、幂等/限流记录后台清理、审批后台过期、
+  审批创建/决策 Webhook 通知（best-effort）；消息带 `run_id`，重跑按 run 级上下文重建历史。
 - **租户隔离**：关键 storage 查询带 tenant 条件；PostgreSQL RLS 策略作为第二道防线；
   KMS 支持 HTTP 密钥服务与 AWS KMS envelope 加密。
 - **开发者体验**：Python SDK、entry-point 工具插件示例、负载/混沌测试回归。
@@ -50,13 +51,14 @@
 - **上下文工程**：工具调用配对安全的窗口裁剪、滚动摘要压缩、超长输出外部卸载 +
   `read_artifact` 分页读取。
 - **可观测与审计**：trace span 落库、结构化审计中间件、分步 checkpoint。
-- **工程化**：`uv` 管理、迁移脚本、Dockerfile、docker-compose、CLI、CI。
+- **工程化**：`uv` 管理、迁移脚本、Dockerfile、docker-compose、CLI、CI（lint/test/
+  迁移双跑/Docker build）。
 
 ## 目录结构
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引 / 013 审批流 / 014 RLS 租户隔离
+├── migrations/                  # 001–015（015 为 worker 租约 fencing token）
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -72,7 +74,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 105 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 111 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
 ```
 
 ## 快速开始
@@ -185,7 +187,11 @@ curl -X POST http://localhost:8000/v1/runs/async \
 
 - `HARNESS_WORKER_ENABLED=true` 时 `harness serve` 会启动 worker；
 - worker 用 `FOR UPDATE SKIP LOCKED` + 租约抢占 `PENDING` 或租约过期的 `RUNNING` run；
+- 每次 claim 轮换 `lease_token`（迁移 015）；heartbeat、renew、release 和 run 状态更新都校验
+  token，租约被其他 worker 回收后旧 worker 写入返回 `CONCURRENCY_CONFLICT`；
 - 执行完成后清理租约；worker 崩溃则租约到期后由其他副本回收；
+- 消息持久化 `run_id`；重跑时以本 run 输入消息为界重建历史，包含输入前对话和本 run 已有消息，
+  不吸收输入之后其他 run 的输出；
 - 异步 run 通过 `GET /v1/runs/{run_id}` 轮询，不提供 SSE（同步/流式接口不受影响）；
 - `HARNESS_WORKER_POLL_INTERVAL`（默认 0.5s）、`HARNESS_WORKER_LEASE_SECONDS`（默认 300s）。
 
@@ -553,7 +559,8 @@ python scripts/load_test.py --base-url http://127.0.0.1:8000 \
   --concurrency 10 --requests 50
 ```
 
-自动化回归包含：并发 run、worker 租约独占/过期回收、provider 故障失败状态。
+自动化回归包含：并发 run、worker 租约独占/过期回收/旧 worker fencing、provider 故障失败状态、
+run 级消息上下文、迁移重放。
 
 ## 测试
 
@@ -563,7 +570,8 @@ uv run ruff check src tests
 ```
 
 真实 PostgreSQL 集成测试默认尝试 `localhost:5433`，可用 `HARNESS_TEST_PG_DSN` 覆盖；
-数据库不可用时自动 skip。CI 使用 PostgreSQL 16 service。
+数据库不可用时自动 skip。CI 使用 PostgreSQL 16 service，并额外执行
+`uv run python scripts/check_migrations.py`（同一 schema 连跑两次迁移）和 Docker build。
 
 ## 数据表
 
@@ -579,23 +587,22 @@ uv run ruff check src tests
   legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
 - 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
-- 审批执行身份目前使用调用方上下文，尚未区分申请人/审批人。
+- 审批记录区分申请人/审批人并禁止自审；工具执行上下文仍取会话用户，不以审批人身份执行。
 - token 估算为启发式，最终以 provider 返回的 usage 为准。
 - Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
-  也没有独立 worker/队列，run 仍绑定 API 进程。
+  后台 worker 已独立，但一次 run 仍由单个 worker 进程执行。
 - 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
-- 幂等记录当前没有 TTL/定期清理；后续需要按 `created_at` 清理过期 key。
-- 异步 run 没有事件持久化/SSE 重放；长任务超过租约时间目前不会自动续租，需要把
-  `HARNESS_WORKER_LEASE_SECONDS` 设大或后续补 heartbeat。
+- 异步 run 没有事件持久化/SSE 重放，客户端需轮询；worker 丢失租约后无法中断已发出的
+  provider/tool 调用，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。
+- 租约 fencing 只保护 run 状态写入；失租 worker 仍可能完成一次在途调用并追加消息。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
 - Python SDK 目前是同步客户端；插件通过 entry point 加载，插件本身需要安装在运行环境里。
 - RLS 策略需要非 owner 数据库角色才生效；当前开发默认 owner 会绕过策略。
-- AWS KMS adapter 需要额外安装 boto3；HTTP KMS 契约仍是默认路径。
+- AWS KMS adapter 需要额外安装 boto3；HTTP KMS 契约仍是默认路径，真实 AWS 尚未验收。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
-- 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
+- 审批过期/升级由维护任务处理，也可在读取时惰性兜底；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。
 - KMS 适配器使用同步 HTTP + 进程内缓存，不包含云厂商 SDK、密钥版本发现或自动重试。
-- OTel 只做服务端导出；尚未 instrument 出站 httpx/OpenAI 请求，traceparent 只做入站传播。
 - 本次只验证了观测栈 compose 配置，未在本机实际拉取/运行 Jaeger/Prometheus/Alertmanager 容器。

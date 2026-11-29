@@ -150,6 +150,7 @@ class TestApprovalAuthorizationAPIKey(unittest.TestCase):
         self.provider = MockProvider()
         self.user_key = generate_api_key("acme")
         self.approver_key = generate_api_key("acme")
+        self.tenant_admin_key = generate_api_key("acme")
         asyncio.run(
             self.storage.create_api_key(
                 ApiKey(
@@ -167,6 +168,16 @@ class TestApprovalAuthorizationAPIKey(unittest.TestCase):
                     name="approver-key",
                     key_hash=hash_api_key(self.approver_key),
                     roles=("approver",),
+                )
+            )
+        )
+        asyncio.run(
+            self.storage.create_api_key(
+                ApiKey(
+                    tenant_id="acme",
+                    name="tenant-admin-key",
+                    key_hash=hash_api_key(self.tenant_admin_key),
+                    roles=("admin",),
                 )
             )
         )
@@ -226,6 +237,31 @@ class TestApprovalAuthorizationAPIKey(unittest.TestCase):
             f"/v1/approvals/{approval_id}/decide",
             headers={"X-API-Key": self.approver_key},
             json={"approved": True, "reviewer": "u1"},
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["error"]["code"], "APPROVAL_SELF_REVIEW")
+
+    def test_tenant_admin_key_cannot_self_review(self) -> None:
+        headers = {"X-API-Key": self.tenant_admin_key, "X-User-Id": "tenant-admin"}
+        session = self.client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={"title": "admin-self", "allowed_tools": ["execute_admin_action"]},
+        ).json()
+        self.provider.enqueue(_danger_call())
+        run = self.client.post(
+            "/v1/runs",
+            headers=headers,
+            json={"session_id": session["session_id"], "input": "go"},
+        ).json()
+        approval_id = self.client.get(
+            "/v1/approvals", headers=headers, params={"run_id": run["run_id"]}
+        ).json()["approvals"][0]["approval_id"]
+
+        denied = self.client.post(
+            f"/v1/approvals/{approval_id}/decide",
+            headers=headers,
+            json={"approved": True, "reviewer": "tenant-admin"},
         )
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(denied.json()["error"]["code"], "APPROVAL_SELF_REVIEW")

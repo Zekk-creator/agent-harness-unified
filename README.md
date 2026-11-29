@@ -507,7 +507,7 @@ Authorization: Bearer {HARNESS_KMS_TOKEN}
 
 行为：
 
-- 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（admin 可覆盖）；
+- 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（仅平台管理员可覆盖）；
 - 审批过期后 decide/resume → `410 APPROVAL_EXPIRED`；
 - `approver`（`HARNESS_APPROVAL_APPROVER_ROLE`）和 `admin` 可跨用户读取/处理审批；
 - 审批列表在读取时惰性过期/升级；尚未做独立后台 sweeper 和外部通知。

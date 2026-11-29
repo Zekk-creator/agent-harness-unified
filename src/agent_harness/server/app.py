@@ -138,7 +138,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if (
             approval.requester_id
             and approval.requester_id == reviewer
-            and not principal_is_admin(principal)
+            and not principal_is_platform_admin(principal)
         ):
             raise ApprovalSelfReviewError(
                 "requester cannot approve their own request"

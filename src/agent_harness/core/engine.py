@@ -288,7 +288,9 @@ class AgentRuntime:
             )
         if run_state.status == RunStatus.PENDING:
             run_state.status = RunStatus.RUNNING
-            run_state = await self.storage.update_run(run_state)
+            run_state = await self.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
 
         vault = await self._load_vault(session)
         effective_temperature = (
@@ -1042,7 +1044,9 @@ class AgentRuntime:
             run_state.completed_at = utc_now()
             run_state.error_code = exc.code
             run_state.error_message = exc.message
-            run_state = await self.storage.update_run(run_state)
+            run_state = await self.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
             await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(
@@ -1057,7 +1061,9 @@ class AgentRuntime:
             run_state.error_code = exc.code
             run_state.error_message = exc.message
             run_state.completed_at = utc_now()
-            run_state = await self.storage.update_run(run_state)
+            run_state = await self.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
             await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(
@@ -1073,7 +1079,9 @@ class AgentRuntime:
             run_state.error_code = "INTERNAL_ERROR"
             run_state.error_message = "Internal server error"
             run_state.completed_at = utc_now()
-            run_state = await self.storage.update_run(run_state)
+            run_state = await self.storage.update_run(
+                run_state, expected_version=run_state.version
+            )
             await self._record_tenant_usage(session, run_state)
             await self._save_checkpoint(run_state)
             yield StreamEvent(

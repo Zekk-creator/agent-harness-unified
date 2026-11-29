@@ -5,6 +5,8 @@
 
 ## 核心能力
 
+- **AgentSpec 契约**：业务提交不可变、版本化 `AgentSpec`（prompt/tools/model/roles/预算），
+  底座校验、解析并在 Session 固定快照；未绑定 AgentSpec 的会话保持旧的 inline 配置。
 - **执行模型**：Session（会话）+ Run（单次任务）分离；ReAct 循环，支持 SSE 流式输出与断点恢复。
 - **有界执行**：单轮步数、累计 token、墙钟超时；连续相同工具+参数的死循环指纹熔断（`LOOP_DETECTED`）。
 - **可取消与配额**：`POST /v1/runs/{id}/cancel` 协作式取消（含 `run.cancelled` 事件）；
@@ -58,12 +60,13 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–015（015 为 worker 租约 fencing token）
+├── migrations/                  # 001–016（015 租约 fencing token，016 Session AgentSpec 快照）
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
 │   ├── core/
 │   │   ├── engine.py            # AgentRuntime：ReAct、预算、HITL、摘要、卸载
+│   │   ├── spec.py              # AgentSpec / Registry / Resolver / 快照
 │   │   ├── types.py             # Session / RunState / Message / Approval / TraceSpan
 │   │   ├── context.py           # 窗口裁剪 + 原子组 + 摘要触发
 │   │   ├── pii.py               # PIIVault / PIISanitizer
@@ -74,7 +77,8 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 111 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
+├── examples/agents/             # AgentSpec entry point 示例
+└── tests/                       # 127 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
 ```
 
 ## 快速开始
@@ -113,6 +117,49 @@ uv run harness serve --host 0.0.0.0 --port 8000
 ```bash
 HARNESS_STORAGE_BACKEND=memory HARNESS_PROVIDER=mock uv run harness serve
 ```
+
+## AgentSpec 契约
+
+业务只提交不可变的 `AgentSpec`；底座负责校验、解析，并在 Session 上固定快照。
+
+```python
+from agent_harness import AgentLimits, AgentSpec
+
+OPS_AGENT = AgentSpec(
+    agent_id="ops-copilot",
+    version="1",
+    system_prompt="You are an operations assistant.",
+    tools=("calculator", "utc_clock"),
+    required_roles=("ops",),
+    temperature=0.2,
+    limits=AgentLimits(max_steps=6, max_total_tokens=12000),
+)
+```
+
+通过 entry point 注册（`HARNESS_PLUGINS_ENABLED` 不影响 AgentSpec 加载）：
+
+```toml
+[project.entry-points."agent_harness.agents"]
+ops = "my_package.ops_agent:OPS_AGENT"
+```
+
+创建会话时绑定：
+
+```bash
+curl -X POST http://localhost:8000/v1/sessions \
+  -H "Content-Type: application/json" \
+  -d '{"agent_id":"ops-copilot","agent_version":"1","user_roles":["ops"]}'
+```
+
+- `agent_version` 省略时使用最后注册的版本；会话随后固定该版本和解析后的快照；
+- provider 仍由部署的 `HARNESS_PROVIDER` 决定，spec 只声明 model id；
+- 绑定 AgentSpec 的会话，prompt/tools/model/temperature/limits 来自 spec；请求级
+  `model`/`temperature` 覆盖会返回 `AGENT_SPEC_OVERRIDE_DENIED`；
+- `tools` 必须是运行中 registry 已注册的工具，否则会话创建失败；
+- `required_roles` 是 any-of，按调用方角色校验；
+- spec 预算只能收紧平台上限，运行时取两者最小值；
+- 未带 `agent_id` 的会话保持旧的 inline prompt/tools 行为；
+- 完整示例见 `examples/agents/`。
 
 ## 关键配置
 
@@ -585,6 +632,13 @@ uv run ruff check src tests
   （例如 `openssl rand -hex 32`），并妥善轮换。
 - API 层支持 per-tenant DB API Key（推荐）和 legacy 全局 Key；DB Key 的租户/角色由密钥绑定。
   legacy 模式的租户/角色头仍由调用方声明。存储层查询仍按 ID，需要调用方始终走 API 层。
+- AgentSpec 目前是进程内 registry + entry point：没有 Agent 目录 API、数据库存储或租户级
+  allowlist；新增/升级业务包需要重启进程。`agent_version` 省略时按最后注册版本，不做 semver 排序。
+- Session 快照存 JSONB（含 prompt/tools/model/limits），API 只返回 `agent_id`/`agent_version`/
+  `agent_spec_hash`，不返回完整快照；`AgentSpec.metadata` 未加密，不要放密钥。
+- 绑定 AgentSpec 的会话拒绝 run 级 `model`/`temperature` 覆盖；要调整请发布新 spec 版本。
+- `AgentSpec.required_roles` 的可信度取决于认证：开发/legacy 模式下角色由调用方自报，
+  生产环境应开启 `HARNESS_AUTH_REQUIRED=true`。
 - 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
 - 审批记录区分申请人/审批人并禁止自审；工具执行上下文仍取会话用户，不以审批人身份执行。

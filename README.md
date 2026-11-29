@@ -117,7 +117,7 @@ docker compose up --build -d
 uv sync --extra dev
 cp .env.example .env
 uv run harness migrate --migrations-dir migrations
-uv run harness serve --host 0.0.0.0 --port 8000
+uv run harness serve --host 127.0.0.1 --port 8000
 ```
 
 无数据库/无 Token 体验：
@@ -224,6 +224,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 
 | 变量 | 默认值 | 作用 |
 | :--- | :--- | :--- |
+| `HARNESS_ENV` | development | `production` 会强制认证与 PII 密钥并关闭 `/docs` |
 | `HARNESS_MAX_STEPS` | 12 | 单 run 最大推理步数 |
 | `HARNESS_MAX_TOTAL_TOKENS` | 32000 | 单 run token 上限 |
 | `HARNESS_MAX_OUTPUT_TOKENS` | 4096 | 单次模型调用 max_tokens 上限 |

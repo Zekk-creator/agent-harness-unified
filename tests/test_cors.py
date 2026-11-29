@@ -60,6 +60,28 @@ class TestCORS(unittest.TestCase):
             "https://ui.example",
         )
 
+    def test_auth_error_also_carries_cors_headers(self) -> None:
+        container = build_container(
+            settings=HarnessSettings(
+                storage_backend="memory",
+                provider="mock",
+                worker_enabled=False,
+                auth_required=True,
+                cors_origins=("https://ui.example",),
+            ),
+            storage=InMemoryStorage(),
+            provider=MockProvider(),
+        )
+        client = TestClient(create_app(container))
+        response = client.get(
+            "/v1/sessions", headers={"Origin": "https://ui.example"}
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.headers.get("access-control-allow-origin"),
+            "https://ui.example",
+        )
+
     def test_unconfigured_origin_is_not_allowed(self) -> None:
         client = self._client(())
         response = client.get(

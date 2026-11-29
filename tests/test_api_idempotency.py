@@ -7,6 +7,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from agent_harness.config import HarnessSettings
+from agent_harness.core.tenant_context import current_tenant
 from agent_harness.core.types import IdempotencyRecord
 from agent_harness.providers.base import ModelResponse
 from agent_harness.providers.mock import MockProvider
@@ -94,6 +95,38 @@ class TestIdempotencyHTTP(unittest.TestCase):
 
         # 复用不能再次调用 provider；否则空队列会失败
         self.assertEqual(len(self.provider._queue), 0)
+
+    def test_stream_replay_restores_tenant_context_for_rls(self) -> None:
+        seen: list[str | None] = []
+
+        class ContextRecordingStorage(InMemoryStorage):
+            async def get_session(self, session_id: str, *, tenant_id=None):
+                seen.append(current_tenant())
+                return await super().get_session(session_id, tenant_id=tenant_id)
+
+        storage = ContextRecordingStorage()
+        provider = MockProvider()
+        container = build_container(
+            settings=HarnessSettings(storage_backend="memory", provider="mock"),
+            storage=storage,
+            provider=provider,
+        )
+        client = TestClient(create_app(container))
+        session = client.post(
+            "/v1/sessions", json={"title": "rls-replay", "tenant_id": "acme"}
+        ).json()
+        payload = {"session_id": session["session_id"], "input": "hi"}
+        headers = {"Idempotency-Key": "replay-tenant"}
+        provider.enqueue(ModelResponse(content="ok", finish_reason="stop"))
+        self.assertEqual(
+            client.post("/v1/runs/stream", headers=headers, json=payload).status_code,
+            200,
+        )
+        seen.clear()
+        replay = client.post("/v1/runs/stream", headers=headers, json=payload)
+        self.assertEqual(replay.status_code, 200)
+        self.assertIn("idempotent_replay", replay.text)
+        self.assertIn("acme", seen)
 
     def test_different_keys_create_different_runs(self) -> None:
         first_payload = {"session_id": self.session["session_id"], "input": "one"}

@@ -43,6 +43,7 @@ from agent_harness.core.types import (
     TenantAgentGrant,
     TenantQuota,
     ToolInvocation,
+    StreamEvent,
     utc_now,
 )
 from agent_harness.storage.postgres import PostgresStorage
@@ -931,6 +932,34 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 single_active=True,
             )
 
+    async def test_run_event_roundtrip_and_tenant_filter(self) -> None:
+        session = await self.storage.create_session(
+            Session(tenant_id="tenant-a", title="events-pg")
+        )
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.COMPLETED)
+        )
+        first = await self.storage.append_run_event(
+            StreamEvent(event="run.started", run_id=run.run_id, step=0, data={"a": 1})
+        )
+        second = await self.storage.append_run_event(
+            StreamEvent(event="run.completed", run_id=run.run_id, step=1, data={"b": 2})
+        )
+        self.assertEqual((first.seq, second.seq), (1, 2))
+        events = await self.storage.list_run_events(
+            run.run_id, tenant_id="tenant-a"
+        )
+        self.assertEqual([item.event for item in events], ["run.started", "run.completed"])
+        self.assertEqual(
+            await self.storage.list_run_events(run.run_id, tenant_id="tenant-b"), []
+        )
+        self.assertEqual(
+            [item.seq for item in await self.storage.list_run_events(
+                run.run_id, after_seq=1
+            )],
+            [2],
+        )
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "
@@ -994,6 +1023,18 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (await app_storage.get_session(created.session_id)).pii_vault,
                     {"forward_map": {"13812345678": "[PHONE_1]"}},
+                )
+                await app_storage.append_run_event(
+                    StreamEvent(
+                        event="run.started",
+                        run_id=app_run.run_id,
+                        step=0,
+                        data={},
+                    )
+                )
+                self.assertEqual(
+                    len(await app_storage.list_run_events(app_run.run_id)),
+                    1,
                 )
             with tenant_context("tenant-a"):
                 self.assertIsNotNone(

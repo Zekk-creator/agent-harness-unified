@@ -16,7 +16,8 @@
   同 key 同 payload 复用同一个 run，terminal 流会 replay 事件；不同 payload 返回 `409`。
 - **后台 Worker**：`POST /v1/runs/async` 只入队，worker 通过 DB 租约抢占 `PENDING` run，
   API 进程重启/多副本不会丢任务；租约过期可被其他 worker 回收，claim 轮换 fencing token，
-  旧 worker 无法覆盖新 owner 的 run 状态。
+  旧 worker 无法覆盖新 owner 的 run 状态；生命周期/tool 事件落 `harness_run_events`，
+  可通过 `GET /v1/runs/{id}/events` 或 `/events/stream` replay（不含 token.delta）。
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
 - **可靠性**：worker 租约 heartbeat/fencing、幂等/限流记录后台清理、审批后台过期、
   审批创建/决策 Webhook 通知（best-effort）；消息带 `run_id`，重跑按 run 级上下文重建历史。
@@ -61,7 +62,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–018（015 租约 fencing，016 快照，017 白名单，018 DB 目录）；
+├── migrations/                  # 001–019（015 fencing，016 快照，017 白名单，018 DB 目录，019 run 事件）；
 │                                # 另有 harness_schema_migrations 由 migrate 自动创建/校验
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
@@ -316,6 +317,16 @@ curl -X POST http://localhost:8000/v1/runs/{run_id}/resume \
 ```
 
 其它：`GET /v1/runs/{run_id}/checkpoints`、`GET /v1/runs/{run_id}/traces`、`GET /v1/tools`。
+
+异步 run 事件回放：
+
+```bash
+# 已持久化的生命周期/tool 事件（含 seq，不含 token.delta）
+curl "http://localhost:8000/v1/runs/{run_id}/events?after_seq=0"
+
+# SSE 跟随；终端后自动结束，空闲时发送 keep-alive 注释
+curl -N "http://localhost:8000/v1/runs/{run_id}/events/stream?after_seq=0"
+```
 
 ## 后台 Worker / 异步 Run
 
@@ -641,7 +652,8 @@ async def sync_order(order_id: str) -> dict[str, str]:
 1. **存储查询**：session/run/messages/approvals/checkpoints/traces/artifacts 等读取支持
    `tenant_id=` 条件；API 对请求租户传入该条件，跨租户直接返回 404。
 2. **PostgreSQL RLS**：`014_rls_tenant_isolation.sql` 对 13 张表启用 Row-Level Security，
-   `017_tenant_agent_allowlist.sql` 为新表 `harness_tenant_agents` 追加策略，共 14 张表；
+   `017_tenant_agent_allowlist.sql` 为 `harness_tenant_agents`、`019_run_events.sql` 为
+   `harness_run_events` 追加策略，共 15 张表；
    策略读取 `current_setting('app.tenant_id', true)`。
    - 迁移不 `FORCE` RLS，表 owner 仍可跑迁移/维护；
    - 生产 API 使用非 owner 角色，连接池获取连接时自动执行
@@ -651,7 +663,8 @@ async def sync_order(order_id: str) -> dict[str, str]:
      harness rls-setup --role harness_app --password '...'
      HARNESS_POSTGRES_APP_DSN=postgresql://harness_app:...@host/db harness serve
      ```
-   - 新增表（如 017 的 `harness_tenant_agents`）后需重跑 `rls-setup`，或手工给 app 角色补授权。
+   - 新增表（017 `harness_tenant_agents`、019 `harness_run_events`）后需重跑 `rls-setup`，
+     或手工给 app 角色补授权；`harness_schema_migrations` 保持 owner-only。
    - 不配置 `HARNESS_POSTGRES_APP_DSN` 时使用 owner 连接池（开发模式，RLS 被绕过）；
    - worker 用 owner/bypass 连接池跨租户 claim，执行 run 时切换 tenant context；
    - API 租户上下文来自认证主体；生产环境应开启 `HARNESS_AUTH_REQUIRED=true`，
@@ -728,7 +741,7 @@ uv run ruff check src tests
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
 `harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
-`harness_schema_migrations`（migrate 管理）、
+`harness_schema_migrations`（migrate 管理）、`harness_run_events`、
 `harness_tenant_quotas`、`harness_tenant_usage`、`harness_tenant_agents`、`harness_agent_specs`、
 `harness_rate_limit_windows`、`harness_idempotency_keys`。
 
@@ -772,9 +785,10 @@ uv run ruff check src tests
 - 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回
   `409 SESSION_BUSY`；这是为了避免并发 run 覆盖会话级 PII vault 与摘要。
 - 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
-- 异步 run 没有事件持久化/SSE 重放，客户端需轮询；worker 丢失租约会取消本地执行协程，
-  但已经发出的 provider/tool 外部调用可能无法强制中止，工具副作用仍需业务侧用
-  `ctx.idempotency_key` 做幂等。
+- 异步 run 持久化生命周期/tool 事件（`harness_run_events`），可通过
+  `GET /v1/runs/{id}/events` 或 `/events/stream` replay；**token.delta 不落库**，不是逐 token
+  流，客户端仍可轮询 run 状态。worker 丢失租约会取消本地执行协程，但已经发出的 provider/tool
+  外部调用可能无法强制中止，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。
 - 租约 fencing 只保护 run 状态写入；失租 worker 仍可能完成一次在途调用并追加消息。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。

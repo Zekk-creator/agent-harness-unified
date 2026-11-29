@@ -201,8 +201,23 @@ class RunWorker:
                 await self._release_lease(run_state)
 
     async def _consume(self, run_id: str) -> None:
-        async for _event in self.runtime.stream_existing_run(run_id=run_id):
-            pass
+        async for event in self.runtime.stream_existing_run(run_id=run_id):
+            # Token deltas are high-volume and not persisted; lifecycle/tool
+            # events are durably replayed by GET /v1/runs/{id}/events[/stream].
+            if event.event == "token.delta":
+                continue
+            try:
+                await self.storage.append_run_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "worker %s failed to persist event %s for run %s",
+                    self.worker_id,
+                    event.event,
+                    run_id,
+                    exc_info=True,
+                )
 
     async def _mark_failed_if_owned(
         self, run_state: RunState, *, code: str, message: str

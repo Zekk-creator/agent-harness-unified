@@ -294,6 +294,12 @@ class AgentRuntime:
                 else self._resolve_temperature(session, None)
             )
         )
+        yield StreamEvent(
+            event="run.started",
+            run_id=run_state.run_id,
+            step=0,
+            data={"session_id": session.session_id, "model": run_state.model},
+        )
         async for event in self._execute_loop(
             run_state=run_state,
             session=session,
@@ -911,10 +917,12 @@ class AgentRuntime:
                         metadata={"step": step, "finish_reason": finish_reason},
                     )
                     assistant_msg = await self.pipeline.run_after_model(mw_ctx, assistant_msg)
+                    # Persist PII placeholders before the message that references
+                    # them; a crash in between must not leave un-restorable text.
+                    await self._persist_vault(run_state.session_id, vault)
                     await self.storage.append_message(
                         run_state.session_id, assistant_msg, run_id=run_state.run_id
                     )
-                    await self._persist_vault(run_state.session_id, vault)
 
                     # Save step checkpoint after model decision
                     await self._save_checkpoint(run_state)
@@ -1391,6 +1399,9 @@ class AgentRuntime:
                     {"tool": tool_call.name, "tenant": tool_context.tenant_id},
                 )
                 result = await self.pipeline.run_after_tool(mw_ctx, tool_call, result)
+                # Persist newly discovered PII placeholders before the tool
+                # output (and any cached invocation output) hits storage.
+                await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
                 if tool_call.name != "read_artifact":
                     result.output, result.truncated = await self._offload_tool_output(
                         run_state, result.output
@@ -1445,7 +1456,6 @@ class AgentRuntime:
 
         run_state.pending_tool_calls = []
         run_state.pending_approval_id = None
-        await self._persist_vault(run_state.session_id, mw_ctx.pii_vault)
         return False, events
 
     async def _offload_tool_output(self, run_state: RunState, output: str) -> tuple[str, bool]:

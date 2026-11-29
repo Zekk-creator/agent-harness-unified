@@ -28,9 +28,11 @@ from agent_harness.core.types import (
     Message,
     RiskLevel,
     Role,
+    RunEvent,
     RunState,
     RunStatus,
     Session,
+    StreamEvent,
     ToolCall,
     ApiKey,
     IdempotencyRecord,
@@ -1473,7 +1475,8 @@ class PostgresStorage(StorageBackend):
                     error_code = 'RUN_ORPHANED',
                     error_message = 'Run had no worker lease and stopped updating',
                     completed_at = NOW(),
-                    updated_at = NOW()
+                    updated_at = NOW(),
+                    version = version + 1
                 FROM stale
                 WHERE r.run_id = stale.run_id
                 RETURNING r.run_id
@@ -1507,6 +1510,77 @@ class PostgresStorage(StorageBackend):
                 """,
                 run_id,
             )
+
+    async def append_run_event(self, event: StreamEvent) -> RunEvent:
+        async with self._acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))",
+                    f"event:{event.run_id}",
+                )
+                seq = await conn.fetchval(
+                    """
+                    SELECT COALESCE(MAX(seq), 0) + 1
+                    FROM harness_run_events
+                    WHERE run_id = $1
+                    """,
+                    event.run_id,
+                )
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO harness_run_events (
+                        run_id, seq, event, step, data_json, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+                    RETURNING run_id, seq, event, step, data_json, created_at
+                    """,
+                    event.run_id,
+                    int(seq),
+                    event.event,
+                    event.step,
+                    json.dumps(event.data, ensure_ascii=False, default=str),
+                    event.timestamp,
+                )
+        return self._row_to_run_event(row)
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 1000,
+        tenant_id: str | None = None,
+    ) -> list[RunEvent]:
+        async with self._acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT e.run_id, e.seq, e.event, e.step, e.data_json, e.created_at
+                FROM harness_run_events e
+                JOIN harness_runs r ON r.run_id = e.run_id
+                JOIN harness_sessions s ON s.session_id = r.session_id
+                WHERE e.run_id = $1
+                  AND e.seq > $2
+                  AND ($4::text IS NULL OR s.tenant_id = $4)
+                ORDER BY e.seq ASC
+                LIMIT $3
+                """,
+                run_id,
+                max(0, after_seq),
+                max(1, min(limit, 5000)),
+                tenant_id,
+            )
+        return [self._row_to_run_event(row) for row in rows]
+
+    @staticmethod
+    def _row_to_run_event(row: Any) -> RunEvent:
+        return RunEvent(
+            run_id=row["run_id"],
+            seq=int(row["seq"]),
+            event=row["event"],
+            step=int(row["step"]),
+            data=_decode_jsonb(row["data_json"], {}),
+            created_at=row["created_at"],
+        )
 
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
         async with self._acquire() as conn:
@@ -1665,7 +1739,8 @@ class PostgresStorage(StorageBackend):
                         error_code = 'APPROVAL_EXPIRED',
                         error_message = 'Approval expired before a reviewer decision',
                         completed_at = $2,
-                        updated_at = $2
+                        updated_at = $2,
+                        version = version + 1
                     WHERE run_id = ANY($1::text[])
                       AND status = 'waiting_approval'
                     """,

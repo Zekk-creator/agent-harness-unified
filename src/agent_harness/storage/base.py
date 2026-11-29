@@ -17,8 +17,10 @@ from agent_harness.core.types import (
     ApprovalRequest,
     Checkpoint,
     Message,
+    RunEvent,
     RunState,
     Session,
+    StreamEvent,
     ToolInvocation,
     TraceSpan,
 )
@@ -98,6 +100,19 @@ class StorageBackend(ABC):
     async def get_run(
         self, run_id: str, *, tenant_id: str | None = None
     ) -> RunState | None: ...
+
+    @abstractmethod
+    async def append_run_event(self, event: StreamEvent) -> RunEvent: ...
+
+    @abstractmethod
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 1000,
+        tenant_id: str | None = None,
+    ) -> list[RunEvent]: ...
 
     @abstractmethod
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None: ...

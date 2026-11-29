@@ -551,6 +551,31 @@ class TraceSpan:
 
 
 @dataclass
+class RunEvent:
+    """Persisted lifecycle event for async run replay/SSE."""
+
+    run_id: str
+    seq: int
+    event: str
+    step: int
+    data: dict[str, Any] = field(default_factory=dict)
+    created_at: datetime = field(default_factory=utc_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "seq": self.seq,
+            "event": self.event,
+            "step": self.step,
+            "data": self.data,
+            "created_at": self.created_at.isoformat(),
+        }
+
+    def to_sse(self) -> str:
+        return f"event: {self.event}\ndata: {json.dumps(self.to_dict(), ensure_ascii=False)}\n\n"
+
+
+@dataclass
 class StreamEvent:
     event: str
     run_id: str

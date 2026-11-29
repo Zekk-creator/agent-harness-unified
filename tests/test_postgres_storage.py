@@ -87,6 +87,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
             "harness_tenant_usage",
             "harness_rate_limit_windows",
             "harness_idempotency_keys",
+            "harness_run_events",
         ]:
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", sql)
         self.assertIn("idx_harness_messages_session_seq_unique", sql)
@@ -163,6 +164,7 @@ class TestPostgresStorage(unittest.IsolatedAsyncioTestCase):
                 "016_agent_spec_sessions.sql",
                 "017_tenant_agent_allowlist.sql",
                 "018_agent_spec_catalog.sql",
+                "019_run_events.sql",
             ],
         )
 

@@ -56,7 +56,7 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_are_applied_once_and_tracked(self) -> None:
         first = await self.storage.apply_migrations(MIGRATIONS_DIR)
         second = await self.storage.apply_migrations(MIGRATIONS_DIR)
-        self.assertEqual(len(first), 18)
+        self.assertEqual(len(first), 19)
         self.assertEqual(second, [])
         self.assertIn("014_rls_tenant_isolation.sql", first)
         self.assertIn("015_run_lease_token.sql", first)
@@ -83,15 +83,15 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
                 self.schema,
             )
         self.assertIn("lease_token", columns)
-        self.assertEqual(policies, 14)
-        self.assertEqual(rls_tables, 14)
+        self.assertEqual(policies, 15)
+        self.assertEqual(rls_tables, 15)
 
     async def test_changed_applied_migration_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "migrations"
             shutil.copytree(MIGRATIONS_DIR, target)
             first = await self.storage.apply_migrations(target)
-            self.assertEqual(len(first), 18)
+            self.assertEqual(len(first), 19)
             (target / "018_agent_spec_catalog.sql").write_text(
                 "SELECT 1;\n", encoding="utf-8"
             )

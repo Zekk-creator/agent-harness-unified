@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -111,23 +112,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.container = app_container
-    if app_container.settings.cors_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=list(app_container.settings.cors_origins),
-            allow_credentials=False,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-            allow_headers=[
-                "Authorization",
-                "X-API-Key",
-                "X-Tenant-Id",
-                "X-User-Id",
-                "X-User-Roles",
-                "Idempotency-Key",
-                "Content-Type",
-            ],
-            expose_headers=["Retry-After"],
-        )
     jwt_verifier = (
         JWTVerifier(app_container.settings.jwt)
         if app_container.settings.jwt.enabled
@@ -416,6 +400,19 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 exc_info=True,
             )
 
+    async def persist_lifecycle_event(event: StreamEvent) -> None:
+        if event.event == "token.delta":
+            return
+        try:
+            await app_container.storage.append_run_event(event)
+        except Exception:
+            logger.warning(
+                "failed to persist run event %s for %s",
+                event.event,
+                event.run_id,
+                exc_info=True,
+            )
+
     async def claim_idempotency(
         request: Request, session: Session, req: CreateRunRequest
     ) -> tuple[str | None, RunState | None]:
@@ -455,7 +452,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             code="IDEMPOTENCY_ERROR",
         )
 
-    async def idempotent_replay(run_state: RunState) -> AsyncIterator[str]:
+    async def idempotent_replay(
+        run_state: RunState, tenant_id: str
+    ) -> AsyncIterator[str]:
         METRICS.inc("harness_idempotency_replays_total", {"mode": "stream"})
         yield StreamEvent(
             event="run.started",
@@ -469,7 +468,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         ).to_sse()
         rendered = run_state
         if run_state.status == RunStatus.COMPLETED:
-            rendered = await app_container.runtime.render_run_state(run_state)
+            # A StreamingResponse body runs after request middleware has reset
+            # the contextual tenant; RLS-backed storage needs it here.
+            with tenant_context(tenant_id):
+                rendered = await app_container.runtime.render_run_state(run_state)
             yield StreamEvent(
                 event="run.completed",
                 run_id=run_state.run_id,
@@ -502,13 +504,6 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.middleware("http")
     async def api_key_guard(request: Request, call_next):
         settings = app_container.settings
-        # Browser CORS preflight carries no credentials; let CORSMiddleware
-        # answer it instead of returning 401.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("Access-Control-Request-Method")
-        ):
-            return await call_next(request)
         if not request.url.path.startswith("/v1"):
             return await call_next(request)
         required = (
@@ -1212,7 +1207,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                     "Idempotency-Key is already in progress; retry after the run finishes"
                 )
             return StreamingResponse(
-                idempotent_replay(existing),
+                idempotent_replay(existing, session.tenant_id),
                 media_type="text/event-stream",
                 headers=_SSE_HEADERS,
             )
@@ -1282,13 +1277,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             if req.approved is not None
             else None
         )
-        run_state = await app_container.runtime.resume_run(
+        async for event in app_container.runtime.stream_resume_run(
             run_id=run_id,
             approval_id=req.approval_id,
             decision=decision,
             temperature=req.temperature,
+        ):
+            await persist_lifecycle_event(event)
+        loaded = await app_container.storage.get_run(
+            run_id, tenant_id=request_tenant(request)
         )
-        return run_state.to_dict()
+        if loaded is None:
+            raise NotFoundError(f"Run '{run_id}' not found")
+        rendered = await app_container.runtime.render_run_state(loaded)
+        return rendered.to_dict()
 
     @app.post("/v1/runs/{run_id}/cancel", status_code=202)
     async def cancel_run(run_id: str, request: Request) -> dict[str, Any]:
@@ -1313,6 +1315,14 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             updated = await app_container.storage.update_run(
                 run_state, expected_version=run_state.version
             )
+            await persist_lifecycle_event(
+                StreamEvent(
+                    event="run.cancelled",
+                    run_id=run_id,
+                    step=updated.current_step,
+                    data={"reason": "cancelled by operator"},
+                )
+            )
             return updated.to_dict()
 
         requested = await app_container.storage.request_run_cancel(run_id)
@@ -1320,6 +1330,112 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             raise ConcurrencyConflictError(f"Run '{run_id}' could not be cancelled")
         latest = await app_container.storage.get_run(run_id)
         return (latest or run_state).to_dict()
+
+    @app.get("/v1/runs/{run_id}/events")
+    async def list_run_events(
+        run_id: str,
+        request: Request,
+        after_seq: int = Query(0, ge=0),
+        limit: int = Query(200, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        run_state = await get_run_for_request(run_id, request)
+        events = await app_container.storage.list_run_events(
+            run_id,
+            after_seq=after_seq,
+            limit=limit,
+            tenant_id=request_tenant(request),
+        )
+        return {
+            "run_id": run_id,
+            "run_status": run_state.status.value,
+            "events": [event.to_dict() for event in events],
+        }
+
+    @app.get("/v1/runs/{run_id}/events/stream")
+    async def stream_run_events(
+        run_id: str,
+        request: Request,
+        after_seq: int = Query(0, ge=0),
+    ) -> StreamingResponse:
+        run_state = await get_run_for_request(run_id, request)
+        session = await app_container.storage.get_session(
+            run_state.session_id, tenant_id=request_tenant(request)
+        )
+        if session is None:
+            raise NotFoundError(f"Session '{run_state.session_id}' not found")
+        tenant = session.tenant_id
+
+        async def event_stream() -> AsyncIterator[str]:
+            cursor = after_seq
+            idle_seconds = 0.0
+            while True:
+                with tenant_context(tenant):
+                    events = await app_container.storage.list_run_events(
+                        run_id,
+                        after_seq=cursor,
+                        limit=500,
+                        tenant_id=tenant,
+                    )
+                    for event in events:
+                        cursor = event.seq
+                        yield event.to_sse()
+                    current = await app_container.storage.get_run(
+                        run_id, tenant_id=tenant
+                    )
+                if current is None:
+                    return
+                if current.status in {
+                    RunStatus.COMPLETED,
+                    RunStatus.FAILED,
+                    RunStatus.CANCELLED,
+                }:
+                    if events:
+                        await asyncio.sleep(0.2)
+                        continue
+                    # The worker may have committed the terminal run state just
+                    # before appending its last event; fetch once more.
+                    with tenant_context(tenant):
+                        late_events = await app_container.storage.list_run_events(
+                            run_id,
+                            after_seq=cursor,
+                            limit=500,
+                            tenant_id=tenant,
+                        )
+                    for event in late_events:
+                        cursor = event.seq
+                        yield event.to_sse()
+                    if late_events:
+                        continue
+                    if cursor == after_seq:
+                        # Sync runs do not have a persisted worker event log;
+                        # still give the subscriber a terminal event.
+                        with tenant_context(tenant):
+                            rendered = await app_container.runtime.render_run_state(
+                                current
+                            )
+                        terminal = StreamEvent(
+                            event=f"run.{current.status.value}",
+                            run_id=run_id,
+                            step=current.current_step,
+                            data={
+                                "output": rendered.final_output,
+                                "error_code": current.error_code,
+                                "error_message": current.error_message,
+                            },
+                        )
+                        yield terminal.to_sse()
+                    return
+                idle_seconds += 0.5
+                if idle_seconds >= 15:
+                    yield ": keep-alive\n\n"
+                    idle_seconds = 0
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
 
     @app.get("/v1/runs/{run_id}/checkpoints")
     async def list_checkpoints(run_id: str, request: Request) -> dict[str, Any]:
@@ -1409,4 +1525,23 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         arguments = await app_container.runtime.preview_approval_arguments(approval_id)
         return {"approval_id": approval_id, "arguments": arguments}
 
+    if app_container.settings.cors_origins:
+        # Added last so Starlette places CORSMiddleware outermost; otherwise an
+        # auth 401/413 response would not carry CORS headers for browser clients.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(app_container.settings.cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "X-API-Key",
+                "X-Tenant-Id",
+                "X-User-Id",
+                "X-User-Roles",
+                "Idempotency-Key",
+                "Content-Type",
+            ],
+            expose_headers=["Retry-After"],
+        )
     return app

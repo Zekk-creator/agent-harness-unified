@@ -69,8 +69,8 @@ async def check(dsn: str, migrations_dir: Path) -> None:
         policies = await conn.fetchval(
             "SELECT COUNT(*) FROM pg_policies WHERE schemaname = $1", schema
         )
-        if policies != 14:
-            raise RuntimeError(f"expected 14 RLS policies after replay, found {policies}")
+        if policies != 15:
+            raise RuntimeError(f"expected 15 RLS policies after replay, found {policies}")
 
         print(
             f"migrations replay OK: {len(files)} files x2, "

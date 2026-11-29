@@ -20,9 +20,11 @@ from agent_harness.core.types import (
     Checkpoint,
     Message,
     Role,
+    RunEvent,
     RunState,
     RunStatus,
     Session,
+    StreamEvent,
     ApiKey,
     IdempotencyRecord,
     TenantQuota,
@@ -48,6 +50,7 @@ class InMemoryStorage(StorageBackend):
         self._checkpoints: dict[str, list[Checkpoint]] = {}
         self._approvals: dict[str, ApprovalRequest] = {}
         self._spans: dict[str, list[TraceSpan]] = {}
+        self._run_events: dict[str, list[RunEvent]] = {}
         self._artifacts: dict[tuple[str, str], str] = {}
         self._invocations: dict[tuple[str, str], ToolInvocation] = {}
         self._api_keys: dict[str, ApiKey] = {}
@@ -335,6 +338,7 @@ class InMemoryStorage(StorageBackend):
             self._runs.pop(run_id, None)
             self._checkpoints.pop(run_id, None)
             self._spans.pop(run_id, None)
+            self._run_events.pop(run_id, None)
         self._approvals = {
             approval_id: approval
             for approval_id, approval in self._approvals.items()
@@ -777,6 +781,7 @@ class InMemoryStorage(StorageBackend):
                 run.error_message = "Run had no worker lease and stopped updating"
                 run.completed_at = utc_now()
                 run.updated_at = run.completed_at
+                run.version += 1
             return min(len(victims), max(1, limit))
 
     async def request_run_cancel(self, run_id: str) -> bool:
@@ -800,6 +805,42 @@ class InMemoryStorage(StorageBackend):
                 if item.run_id == run_id and item.status == ApprovalStatus.PENDING:
                     item.status = ApprovalStatus.CANCELLED
                     item.decided_at = utc_now()
+
+    async def append_run_event(self, event: StreamEvent) -> RunEvent:
+        async with self._lock:
+            if event.run_id not in self._runs:
+                raise NotFoundError(f"Run '{event.run_id}' not found")
+            events = self._run_events.setdefault(event.run_id, [])
+            stored = RunEvent(
+                run_id=event.run_id,
+                seq=len(events) + 1,
+                event=event.event,
+                step=event.step,
+                data=copy.deepcopy(event.data),
+                created_at=event.timestamp,
+            )
+            events.append(stored)
+            return copy.deepcopy(stored)
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 1000,
+        tenant_id: str | None = None,
+    ) -> list[RunEvent]:
+        async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return []
+            if tenant_id is not None:
+                session = self._sessions.get(run.session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return []
+            events = self._run_events.get(run_id, [])
+            selected = [item for item in events if item.seq > max(0, after_seq)]
+            return [copy.deepcopy(item) for item in selected[: max(1, min(limit, 5000))]]
 
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None:
         async with self._lock:
@@ -894,6 +935,7 @@ class InMemoryStorage(StorageBackend):
                     run.error_message = "Approval expired before a reviewer decision"
                     run.completed_at = now
                     run.updated_at = now
+                    run.version += 1
             return expired
 
     async def decide_approval(

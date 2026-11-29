@@ -31,6 +31,14 @@ class Middleware:
 
     name: str = "middleware"
 
+    def validate_input(self, text: str) -> None:
+        """Validate a *new* user input before it is persisted or queued.
+
+        This hook is intentionally synchronous and step-free: the runtime calls it
+        at the ingress of stream_run/enqueue_run, before any DB write, so a blocked
+        input never becomes part of the session history.
+        """
+
     async def before_model(
         self, ctx: MiddlewareContext, messages: list[Message]
     ) -> list[Message]:
@@ -114,6 +122,8 @@ class PIIRedactionMiddleware(Middleware):
             pinned=message.pinned,
             metadata={**message.metadata, "pii_redacted": True},
             created_at=message.created_at,
+            seq_no=message.seq_no,
+            run_id=message.run_id,
         )
 
     async def before_model(
@@ -163,17 +173,31 @@ class PolicyGuardrailMiddleware(Middleware):
             list(blocked_patterns) if blocked_patterns is not None else list(self.DEFAULT_BLOCKED_PATTERNS)
         )
 
+    def _check_text(self, text: str, *, step: int | None = None) -> None:
+        for rule_name, pattern in self.blocked_patterns:
+            if pattern.search(text):
+                raise GuardrailViolationError(
+                    f"Input blocked by policy rule '{rule_name}'",
+                    details={"rule": rule_name, "step": step},
+                )
+
+    def validate_input(self, text: str) -> None:
+        self._check_text(text)
+
     async def before_model(
         self, ctx: MiddlewareContext, messages: list[Message]
     ) -> list[Message]:
+        # Only the *current run's* user input is re-checked here. Historical user
+        # messages are deliberately ignored: if they matched a rule they would
+        # otherwise brick every later run in the session. New input is validated
+        # before persistence by AgentRuntime.validate_input(), so this is only a
+        # defense-in-depth check for callers that bypass that ingress.
         for msg in messages:
-            if msg.role.value == "user":
-                for rule_name, pattern in self.blocked_patterns:
-                    if pattern.search(msg.content):
-                        raise GuardrailViolationError(
-                            f"Input blocked by policy rule '{rule_name}'",
-                            details={"rule": rule_name, "step": ctx.step},
-                        )
+            if msg.role.value != "user":
+                continue
+            if msg.run_id is not None and msg.run_id != ctx.run_state.run_id:
+                continue
+            self._check_text(msg.content, step=ctx.step)
         return messages
 
     async def before_tool(self, ctx: MiddlewareContext, tool_call: ToolCall) -> ToolCall:
@@ -230,6 +254,10 @@ class MiddlewarePipeline:
 
     def add(self, middleware: Middleware) -> None:
         self._middlewares.append(middleware)
+
+    def validate_input(self, text: str) -> None:
+        for middleware in self._middlewares:
+            middleware.validate_input(text)
 
     async def run_before_model(
         self, ctx: MiddlewareContext, messages: list[Message]

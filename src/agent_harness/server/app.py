@@ -922,6 +922,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def enqueue_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
+        app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
@@ -940,6 +941,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
+        app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
@@ -968,6 +970,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     async def stream_run(req: CreateRunRequest, request: Request) -> StreamingResponse:
         session = await get_session_for_request(req.session_id, request)
         ensure_no_spec_override(session, req)
+        app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:

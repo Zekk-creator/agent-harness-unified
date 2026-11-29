@@ -187,6 +187,15 @@ class AgentRuntime:
             raise NotFoundError(f"Run '{run_id_holder[0]}' not found")
         return await self.render_run_state(loaded)
 
+    def validate_input(self, user_input: str) -> None:
+        """Validate a new user input before it is persisted or queued.
+
+        Guardrail validation must happen before create_run/append_message: a
+        rejected input that was already stored would be replayed on every later
+        turn in the same session.
+        """
+        self.pipeline.validate_input(user_input)
+
     async def enqueue_run(
         self,
         *,
@@ -198,6 +207,7 @@ class AgentRuntime:
         run_id: str | None = None,
     ) -> RunState:
         """把 run 放入 PENDING 队列，由后台 worker 执行。"""
+        self.validate_input(user_input)
         session = await self.storage.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
@@ -277,6 +287,7 @@ class AgentRuntime:
         run_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Start a new run on an existing session and stream lifecycle/token events."""
+        self.validate_input(user_input)
         session = await self.storage.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")

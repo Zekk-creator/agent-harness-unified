@@ -13,7 +13,12 @@ import time
 from typing import Any, AsyncIterator
 
 from agent_harness.config import RuntimeSettings
-from agent_harness.core.context import ContextManager, ContextSnapshot, estimate_tokens
+from agent_harness.core.context import (
+    TOOL_OUTPUT_TRUST_INSTRUCTION,
+    ContextManager,
+    ContextSnapshot,
+    estimate_tokens,
+)
 from agent_harness.core.errors import (
     AgentSpecError,
     ApprovalExpiredError,
@@ -516,10 +521,17 @@ class AgentRuntime:
         compacted_ids = set(session.metadata.get("compacted_message_ids", []))
         summary = str(session.metadata.get("compacted_summary", "") or "")
         active = [msg for msg in history if msg.message_id not in compacted_ids]
+        extra_instructions = summary or None
+        if self.settings.wrap_tool_output:
+            extra_instructions = (
+                f"{summary}\n\n{TOOL_OUTPUT_TRUST_INSTRUCTION}".strip()
+                if summary
+                else TOOL_OUTPUT_TRUST_INSTRUCTION
+            )
         snapshot = self.context_manager.build_context(
             system_prompt=system_prompt,
             history=active,
-            extra_instructions=summary or None,
+            extra_instructions=extra_instructions,
         )
         if not snapshot.dropped_messages or not self.settings.enable_summary_compaction:
             return snapshot
@@ -572,10 +584,17 @@ class AgentRuntime:
                 logger.warning("会话摘要落盘失败", exc_info=True)
 
         active = [msg for msg in history if msg.message_id not in compacted_ids]
+        extra_instructions = summary or None
+        if self.settings.wrap_tool_output:
+            extra_instructions = (
+                f"{summary}\n\n{TOOL_OUTPUT_TRUST_INSTRUCTION}".strip()
+                if summary
+                else TOOL_OUTPUT_TRUST_INSTRUCTION
+            )
         return self.context_manager.build_context(
             system_prompt=system_prompt,
             history=active,
-            extra_instructions=summary or None,
+            extra_instructions=extra_instructions,
         )
 
     async def _abort_orphaned_run(self, run_id: str, reason: str) -> None:
@@ -1345,6 +1364,11 @@ class AgentRuntime:
                 if tool_call.name != "read_artifact":
                     result.output, result.truncated = await self._offload_tool_output(
                         run_state, result.output
+                    )
+                if self.settings.wrap_tool_output:
+                    result.output = (
+                        f'<untrusted_data source="{tool_call.name}">\n'
+                        f"{result.output}\n</untrusted_data>"
                     )
                 if is_high_risk:
                     try:

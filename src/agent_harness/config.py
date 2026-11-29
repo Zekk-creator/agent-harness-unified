@@ -82,6 +82,8 @@ class RuntimeSettings:
     max_total_tokens: int = 32000
     max_output_tokens: int = 4096
     max_tool_calls_per_step: int = 32
+    # 工具输出是不可信数据：默认包裹 <untrusted_data> 并注入固定 system 约定。
+    wrap_tool_output: bool = True
     run_timeout_seconds: float = 180.0
     context_max_tokens: int = 16000
     tool_output_max_chars: int = 4000
@@ -227,6 +229,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             max_total_tokens=_env_int("HARNESS_MAX_TOTAL_TOKENS", 32000),
             max_output_tokens=_env_int("HARNESS_MAX_OUTPUT_TOKENS", 4096),
             max_tool_calls_per_step=_env_int("HARNESS_MAX_TOOL_CALLS_PER_STEP", 32),
+            wrap_tool_output=_env_bool("HARNESS_WRAP_TOOL_OUTPUT", True),
             run_timeout_seconds=_env_float("HARNESS_RUN_TIMEOUT_SECONDS", 180.0),
             context_max_tokens=_env_int("HARNESS_CONTEXT_MAX_TOKENS", 16000),
             tool_output_max_chars=_env_int("HARNESS_TOOL_OUTPUT_MAX_CHARS", 4000),

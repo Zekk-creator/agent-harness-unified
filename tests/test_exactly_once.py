@@ -142,7 +142,7 @@ class TestExactlyOnceHighRisk(unittest.IsolatedAsyncioTestCase):
         tool_msg = next(
             m for m in messages if m.role.value == "tool" and m.tool_call_id == "c_danger"
         )
-        self.assertEqual(tool_msg.content, "cached-result")
+        self.assertIn("cached-result", tool_msg.content)
 
     async def test_normal_high_risk_execution_records_invocation_and_key(self) -> None:
         seen: dict[str, str] = {}
@@ -180,7 +180,7 @@ class TestExactlyOnceHighRisk(unittest.IsolatedAsyncioTestCase):
         invocation = await storage.get_tool_invocation(paused.run_id, "c_danger")
         self.assertIsNotNone(invocation)
         self.assertEqual(invocation.status, "succeeded")
-        self.assertEqual(invocation.output, "executed")
+        self.assertIn("executed", invocation.output or "")
         self.assertEqual(seen["key"], f"{paused.run_id}:c_danger")
 
 

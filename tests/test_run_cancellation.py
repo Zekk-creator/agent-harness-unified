@@ -86,7 +86,7 @@ class TestRunCancellationEngine(unittest.IsolatedAsyncioTestCase):
             for message in messages
             if message.role.value == "tool"
         }
-        self.assertEqual(tool_messages["c1"].content, "first-done")
+        self.assertIn("first-done", tool_messages["c1"].content)
         self.assertIn("用户取消", tool_messages["c2"].content)
 
 

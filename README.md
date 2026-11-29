@@ -222,6 +222,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_MAX_TOTAL_TOKENS` | 32000 | 单 run token 上限 |
 | `HARNESS_MAX_OUTPUT_TOKENS` | 4096 | 单次模型调用 max_tokens 上限 |
 | `HARNESS_MAX_TOOL_CALLS_PER_STEP` | 32 | 单步最多接受的 tool_calls 数 |
+| `HARNESS_WRAP_TOOL_OUTPUT` | true | 工具输出包裹 `<untrusted_data>` 并注入信任边界约定 |
 | `HARNESS_RUN_TIMEOUT_SECONDS` | 180 | 单 run 墙钟上限 |
 | `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
 | `HARNESS_SESSION_SINGLE_RUN` | true | 同一会话同时只允许一个活跃 run；并发创建返回 `409 SESSION_BUSY` |

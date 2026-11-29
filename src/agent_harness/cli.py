@@ -383,8 +383,8 @@ def purge_command(older_than_days: int, tenant: str | None, dry_run: bool) -> No
             if dry_run:
                 return sessions, 0, 0
             sessions = await storage.purge_sessions_before(cutoff, tenant)
-            idempotency = await storage.purge_idempotency_before(cutoff)
-            windows = await storage.purge_rate_limit_windows_before(cutoff)
+            idempotency = await storage.purge_idempotency_before(cutoff, tenant)
+            windows = await storage.purge_rate_limit_windows_before(cutoff, tenant)
             return sessions, idempotency, windows
         finally:
             await storage.close()

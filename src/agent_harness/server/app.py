@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import time
 from typing import Any, AsyncIterator
 
@@ -57,6 +58,9 @@ from agent_harness.server.schemas import (
     PublishAgentRequest,
     ResumeRunRequest,
 )
+
+
+logger = logging.getLogger("agent_harness.server")
 
 
 def create_app(container: HarnessContainer | None = None) -> FastAPI:
@@ -296,15 +300,50 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     async def idempotent_run(
         record: IdempotencyRecord, request_hash: str
-    ) -> RunState:
+    ) -> RunState | None:
         if record.request_hash != request_hash:
             raise ConcurrencyConflictError(
-                "Idempotency-Key was reused with a different request payload"
+                "Idempotency-Key was reused with a different request payload",
+                code="IDEMPOTENCY_PAYLOAD_MISMATCH",
             )
         existing = await app_container.storage.get_run(record.run_id)
-        if existing is None:
-            raise NotFoundError(f"Idempotent run '{record.run_id}' not found")
-        return existing
+        if existing is not None:
+            return existing
+        age = (utc_now() - record.created_at).total_seconds()
+        if age <= app_container.settings.idempotency_orphan_seconds:
+            # Another request has claimed the key but has not created its run
+            # yet. This is "in progress", not "not found".
+            raise ConcurrencyConflictError(
+                "Idempotency-Key is already in progress; retry after the run starts",
+                code="IDEMPOTENCY_IN_PROGRESS",
+            )
+        # A previous attempt crashed before creating the run. Reclaim the key
+        # instead of returning a permanent 404.
+        await app_container.storage.delete_idempotency_record(
+            record.tenant_id, record.scope, record.idempotency_key
+        )
+        return None
+
+    async def cleanup_unused_idempotency(
+        request: Request, session: Session, run_id: str | None
+    ) -> None:
+        """Remove the reservation only if no run row was actually created."""
+        if not run_id:
+            return
+        key = request.headers.get("Idempotency-Key")
+        if not key:
+            return
+        try:
+            if await app_container.storage.get_run(run_id) is None:
+                await app_container.storage.delete_idempotency_record(
+                    session.tenant_id, "run.create", key
+                )
+        except Exception:
+            logger.warning(
+                "failed to clean up unused idempotency key for run %s",
+                run_id,
+                exc_info=True,
+            )
 
     async def claim_idempotency(
         request: Request, session: Session, req: CreateRunRequest
@@ -319,32 +358,31 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             )
         scope = "run.create"
         request_hash = run_request_hash(req)
-        existing = await app_container.storage.get_idempotency_record(
-            session.tenant_id, scope, key
-        )
-        if existing is not None:
-            return None, await idempotent_run(existing, request_hash)
-
-        run_id = new_id("run")
-        record = IdempotencyRecord(
-            idempotency_key=key,
-            tenant_id=session.tenant_id,
-            scope=scope,
-            request_hash=request_hash,
-            run_id=run_id,
-        )
-        created = await app_container.storage.create_idempotency_record(record)
-        if created:
-            return run_id, None
-
-        existing = await app_container.storage.get_idempotency_record(
-            session.tenant_id, scope, key
-        )
-        if existing is None:
-            raise HarnessError(
-                "Failed to claim idempotency key", code="IDEMPOTENCY_ERROR"
+        for _attempt in range(3):
+            existing = await app_container.storage.get_idempotency_record(
+                session.tenant_id, scope, key
             )
-        return None, await idempotent_run(existing, request_hash)
+            if existing is not None:
+                resolved = await idempotent_run(existing, request_hash)
+                if resolved is not None:
+                    return None, resolved
+                # The stale reservation was removed; try to claim it again.
+                continue
+
+            run_id = new_id("run")
+            record = IdempotencyRecord(
+                idempotency_key=key,
+                tenant_id=session.tenant_id,
+                scope=scope,
+                request_hash=request_hash,
+                run_id=run_id,
+            )
+            if await app_container.storage.create_idempotency_record(record):
+                return run_id, None
+        raise HarnessError(
+            "Failed to claim idempotency key after concurrent retries",
+            code="IDEMPOTENCY_ERROR",
+        )
 
     async def idempotent_replay(run_state: RunState) -> AsyncIterator[str]:
         METRICS.inc("harness_idempotency_replays_total", {"mode": "stream"})
@@ -985,14 +1023,18 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if existing is not None:
             rendered = await app_container.runtime.render_run_state(existing)
             return rendered.to_dict()
-        run_state = await app_container.runtime.enqueue_run(
-            session_id=req.session_id,
-            user_input=req.input,
-            model=req.model,
-            temperature=req.temperature,
-            metadata=req.metadata,
-            run_id=reserved_run_id,
-        )
+        try:
+            run_state = await app_container.runtime.enqueue_run(
+                session_id=req.session_id,
+                user_input=req.input,
+                model=req.model,
+                temperature=req.temperature,
+                metadata=req.metadata,
+                run_id=reserved_run_id,
+            )
+        except Exception:
+            await cleanup_unused_idempotency(request, session, reserved_run_id)
+            raise
         rendered = await app_container.runtime.render_run_state(run_state)
         return rendered.to_dict()
 
@@ -1015,14 +1057,18 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             METRICS.inc("harness_idempotency_replays_total", {"mode": "sync"})
             rendered = await app_container.runtime.render_run_state(existing)
             return rendered.to_dict()
-        run_state = await app_container.runtime.run_and_return(
-            session_id=req.session_id,
-            user_input=req.input,
-            model=req.model,
-            temperature=req.temperature,
-            metadata=req.metadata,
-            run_id=reserved_run_id,
-        )
+        try:
+            run_state = await app_container.runtime.run_and_return(
+                session_id=req.session_id,
+                user_input=req.input,
+                model=req.model,
+                temperature=req.temperature,
+                metadata=req.metadata,
+                run_id=reserved_run_id,
+            )
+        except Exception:
+            await cleanup_unused_idempotency(request, session, reserved_run_id)
+            raise
         return run_state.to_dict()
 
     @app.post("/v1/runs/stream")
@@ -1047,15 +1093,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
         async def event_generator() -> AsyncIterator[str]:
             with tenant_context(session.tenant_id):
-                async for event in app_container.runtime.stream_run(
-                    session_id=req.session_id,
-                    user_input=req.input,
-                    model=req.model,
-                    temperature=req.temperature,
-                    metadata=req.metadata,
-                    run_id=reserved_run_id,
-                ):
-                    yield event.to_sse()
+                try:
+                    async for event in app_container.runtime.stream_run(
+                        session_id=req.session_id,
+                        user_input=req.input,
+                        model=req.model,
+                        temperature=req.temperature,
+                        metadata=req.metadata,
+                        run_id=reserved_run_id,
+                    ):
+                        yield event.to_sse()
+                finally:
+                    await cleanup_unused_idempotency(
+                        request, session, reserved_run_id
+                    )
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 

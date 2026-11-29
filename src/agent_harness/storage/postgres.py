@@ -739,33 +739,41 @@ class PostgresStorage(StorageBackend):
                 )
         return len(session_ids)
 
-    async def purge_idempotency_before(self, cutoff: datetime) -> int:
+    async def purge_idempotency_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
         async with self._admin_acquire() as conn:
             count = await conn.fetchval(
                 """
                 WITH deleted AS (
                     DELETE FROM harness_idempotency_keys
                     WHERE created_at < $1
+                      AND ($2::text IS NULL OR tenant_id = $2)
                     RETURNING 1
                 )
                 SELECT COUNT(*) FROM deleted
                 """,
                 cutoff,
+                tenant_id,
             )
         return int(count)
 
-    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int:
+    async def purge_rate_limit_windows_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
         async with self._admin_acquire() as conn:
             count = await conn.fetchval(
                 """
                 WITH deleted AS (
                     DELETE FROM harness_rate_limit_windows
                     WHERE window_start < $1
+                      AND ($2::text IS NULL OR tenant_id = $2)
                     RETURNING 1
                 )
                 SELECT COUNT(*) FROM deleted
                 """,
                 cutoff,
+                tenant_id,
             )
         return int(count)
 

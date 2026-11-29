@@ -224,6 +224,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
 | `HARNESS_SESSION_SINGLE_RUN` | true | 同一会话同时只允许一个活跃 run；并发创建返回 `409 SESSION_BUSY` |
 | `HARNESS_STALE_RUN_SECONDS` | 900 | 无 lease 的 RUNNING run 超过该时间由维护任务判失败 |
+| `HARNESS_IDEMPOTENCY_ORPHAN_SECONDS` | 60 | 幂等记录已抢占但 run 未创建的宽限期，超时可回收 |
 | `HARNESS_WORKER_CONCURRENCY` | 4 | 每个进程并发消费的 run 数 |
 | `HARNESS_WORKER_MAX_ATTEMPTS` | 5 | 单 run 最大抢占次数，超过标记 `MAX_ATTEMPTS` |
 | `HARNESS_CONTEXT_MAX_TOKENS` | 16000 | 单次上下文预算 |
@@ -339,7 +340,8 @@ Idempotency-Key: <client-generated-key>
 - 同 key、同 payload（session/input/model/temperature/metadata）→ 返回同一个 run；
 - 已完成/失败/取消的 run，stream 请求会 replay `run.started` + 终态事件；
 - 同 key、不同 payload → `409`；
-- 同 key 仍执行中 → `409`，客户端应稍后重试；
+- 同 key 仍执行中 → `409 IDEMPOTENCY_IN_PROGRESS`，客户端应稍后重试；
+- 抢占后 run 未创建且超过 `HARNESS_IDEMPOTENCY_ORPHAN_SECONDS` → 自动回收并重新创建；
 - key 长度上限 200。
 
 ## Run 取消与租户配额
@@ -460,7 +462,7 @@ curl "http://localhost:8000/v1/sessions/sess_xxx/messages?limit=50&before_seq=10
 ```bash
 # 先 dry-run
 harness purge --older-than-days 30 --dry-run
-# 真正删除（跳过仍有 active run 的会话）
+# 真正删除（跳过仍有 active run 的会话；带 --tenant 时幂等/限流记录也只清理该租户）
 harness purge --older-than-days 30 --tenant acme
 ```
 

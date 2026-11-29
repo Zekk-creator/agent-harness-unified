@@ -394,21 +394,28 @@ class InMemoryStorage(StorageBackend):
             for run in self._runs.values()
         )
 
-    async def purge_idempotency_before(self, cutoff: datetime) -> int:
+    async def purge_idempotency_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
         async with self._lock:
             victims = [
                 key
                 for key, record in self._idempotency.items()
                 if record.created_at < cutoff
+                and (tenant_id is None or record.tenant_id == tenant_id)
             ]
             for key in victims:
                 self._idempotency.pop(key, None)
             return len(victims)
 
-    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int:
+    async def purge_rate_limit_windows_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int:
         async with self._lock:
             victims = [
-                key for key in self._rate_windows if key[1] < cutoff
+                key
+                for key in self._rate_windows
+                if key[1] < cutoff and (tenant_id is None or key[0] == tenant_id)
             ]
             for key in victims:
                 self._rate_windows.pop(key, None)

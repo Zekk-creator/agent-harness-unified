@@ -149,6 +149,8 @@ class HarnessSettings:
     # 无 lease 的 RUNNING run（同步/SSE 进程崩溃或客户端断连）超过该时间判失败。
     stale_run_seconds: int = 900
     idempotency_ttl_seconds: int = 86400
+    # 幂等记录已抢占但 run 尚未创建时，视为 in-progress 的宽限期；超过后可回收。
+    idempotency_orphan_seconds: int = 60
     rate_limit_window_retention_seconds: int = 3600
     notification_webhook_url: str = ""
     notification_webhook_token: str = ""
@@ -191,6 +193,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         maintenance_interval_seconds=_env_int("HARNESS_MAINTENANCE_INTERVAL_SECONDS", 60),
         stale_run_seconds=_env_int("HARNESS_STALE_RUN_SECONDS", 900),
         idempotency_ttl_seconds=_env_int("HARNESS_IDEMPOTENCY_TTL_SECONDS", 86400),
+        idempotency_orphan_seconds=_env_int("HARNESS_IDEMPOTENCY_ORPHAN_SECONDS", 60),
         rate_limit_window_retention_seconds=_env_int(
             "HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS", 3600
         ),

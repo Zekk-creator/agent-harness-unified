@@ -856,6 +856,45 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded.status, RunStatus.FAILED)
         self.assertEqual(loaded.error_code, "RUN_ORPHANED")
 
+    async def test_tenant_scoped_purge(self) -> None:
+        old = utc_now() - timedelta(days=2)
+        for tenant, key in (("acme", "acme-old"), ("other", "other-old")):
+            await self.storage.create_idempotency_record(
+                IdempotencyRecord(
+                    idempotency_key=key,
+                    tenant_id=tenant,
+                    scope="run.create",
+                    request_hash="hash",
+                    run_id=f"run-{key}",
+                    created_at=old,
+                )
+            )
+            await self.storage.increment_rate_limit(tenant, old)
+
+        idempotency_removed = await self.storage.purge_idempotency_before(
+            old + timedelta(seconds=1), "acme"
+        )
+        windows_removed = await self.storage.purge_rate_limit_windows_before(
+            old + timedelta(seconds=1), "acme"
+        )
+        self.assertEqual(idempotency_removed, 1)
+        self.assertEqual(windows_removed, 1)
+        self.assertIsNone(
+            await self.storage.get_idempotency_record("acme", "run.create", "acme-old")
+        )
+        self.assertIsNotNone(
+            await self.storage.get_idempotency_record(
+                "other", "run.create", "other-old"
+            )
+        )
+        async with self.pool.acquire() as conn:
+            other_window = await conn.fetchval(
+                "SELECT COUNT(*) FROM harness_rate_limit_windows "
+                "WHERE tenant_id = 'other' AND window_start = $1",
+                old,
+            )
+        self.assertEqual(other_window, 1)
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "

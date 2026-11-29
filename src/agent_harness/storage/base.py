@@ -171,10 +171,14 @@ class StorageBackend(ABC):
     ) -> int: ...
 
     @abstractmethod
-    async def purge_idempotency_before(self, cutoff: datetime) -> int: ...
+    async def purge_idempotency_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int: ...
 
     @abstractmethod
-    async def purge_rate_limit_windows_before(self, cutoff: datetime) -> int: ...
+    async def purge_rate_limit_windows_before(
+        self, cutoff: datetime, tenant_id: str | None = None
+    ) -> int: ...
 
     # --- Background worker leases / queue ---
     @abstractmethod

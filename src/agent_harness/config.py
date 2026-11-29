@@ -139,6 +139,8 @@ class HarnessSettings:
     # role (or the deployment-wide legacy API key) may publish/disable agents.
     platform_admin_role: str = "platform-admin"
     worker_enabled: bool = True
+    worker_concurrency: int = 4
+    worker_max_attempts: int = 5
     worker_poll_interval: float = 0.5
     worker_lease_seconds: int = 300
     worker_heartbeat_interval_seconds: float = 0.0
@@ -178,6 +180,8 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         ).strip()
         or "platform-admin",
         worker_enabled=_env_bool("HARNESS_WORKER_ENABLED", True),
+        worker_concurrency=_env_int("HARNESS_WORKER_CONCURRENCY", 4),
+        worker_max_attempts=_env_int("HARNESS_WORKER_MAX_ATTEMPTS", 5),
         worker_poll_interval=_env_float("HARNESS_WORKER_POLL_INTERVAL", 0.5),
         worker_lease_seconds=_env_int("HARNESS_WORKER_LEASE_SECONDS", 300),
         worker_heartbeat_interval_seconds=_env_float(

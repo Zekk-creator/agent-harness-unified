@@ -26,30 +26,50 @@ class RunWorker:
         poll_interval: float = 0.5,
         lease_seconds: int = 300,
         heartbeat_interval_seconds: float = 0.0,
+        max_concurrency: int = 1,
+        max_attempts: int = 5,
     ) -> None:
         self.runtime = runtime
         self.storage = storage
         self.worker_id = worker_id or new_id("worker")
-        self.poll_interval = poll_interval
-        self.lease_seconds = lease_seconds
-        self.heartbeat_interval_seconds = (
-            heartbeat_interval_seconds
-            if heartbeat_interval_seconds > 0
-            else max(5.0, lease_seconds / 3.0)
-        )
+        self.poll_interval = max(0.01, poll_interval)
+        self.lease_seconds = max(1, int(lease_seconds))
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.max_attempts = max(1, int(max_attempts))
+        if heartbeat_interval_seconds > 0:
+            self.heartbeat_interval_seconds = max(
+                0.1, min(heartbeat_interval_seconds, self.lease_seconds * 0.8)
+            )
+        else:
+            # Must stay well below the lease; max(5, lease/3) would renew after
+            # the lease already expired for lease_seconds < 15.
+            self.heartbeat_interval_seconds = max(
+                0.1, min(self.lease_seconds / 3.0, 60.0)
+            )
         self._stop = asyncio.Event()
-        self._task: asyncio.Task[None] | None = None
+        self._tasks: list[asyncio.Task[None]] = []
 
     async def start(self) -> None:
-        if self._task is None or self._task.done():
-            self._stop.clear()
-            self._task = asyncio.create_task(self._loop(), name=self.worker_id)
+        active = [task for task in self._tasks if not task.done()]
+        if active:
+            return
+        self._stop.clear()
+        self._tasks = [
+            asyncio.create_task(self._loop(), name=f"{self.worker_id}-{index}")
+            for index in range(self.max_concurrency)
+        ]
 
     async def stop(self) -> None:
         self._stop.set()
-        if self._task is not None:
-            await self._task
-            self._task = None
+        tasks = list(self._tasks)
+        self._tasks = []
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(
+                    result, asyncio.CancelledError
+                ):
+                    logger.error("worker task stopped with error", exc_info=result)
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
@@ -69,7 +89,18 @@ class RunWorker:
                 continue
 
             METRICS.inc("harness_worker_claims_total")
-            await self._execute(run_state)
+            try:
+                await self._execute(run_state)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # A single poisoned run must never terminate the claim loop.
+                logger.exception(
+                    "worker %s failed to execute run %s",
+                    self.worker_id,
+                    run_state.run_id,
+                )
+                await self._sleep(self.poll_interval)
 
     async def _sleep(self, timeout: float) -> None:
         try:
@@ -78,67 +109,167 @@ class RunWorker:
             pass
 
     async def _execute(self, run_state: RunState) -> None:
-        tenant = await self.storage.get_session_tenant(run_state.session_id)
+        try:
+            tenant = await self.storage.get_session_tenant(run_state.session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "worker %s could not resolve tenant for run %s; lease will expire",
+                self.worker_id,
+                run_state.run_id,
+            )
+            return
+
         with tenant_context(tenant):
+            if run_state.attempts > self.max_attempts:
+                await self._mark_failed(
+                    run_state,
+                    code="MAX_ATTEMPTS",
+                    message=(
+                        f"Run exceeded max attempts ({self.max_attempts}); "
+                        "check the worker/provider logs"
+                    ),
+                )
+                await self._release_lease(run_state)
+                return
+
+            lease_lost = asyncio.Event()
             heartbeat_task = asyncio.create_task(
-                self._heartbeat(run_state.run_id, run_state.lease_token),
+                self._heartbeat(run_state.run_id, run_state.lease_token, lease_lost),
                 name=f"{self.worker_id}-heartbeat",
             )
+            execution_task = asyncio.create_task(
+                self._consume(run_state.run_id),
+                name=f"{self.worker_id}-exec-{run_state.run_id}",
+            )
+            lease_lost_task = asyncio.create_task(
+                lease_lost.wait(),
+                name=f"{self.worker_id}-lease-{run_state.run_id}",
+            )
             try:
-                async for _ in self.runtime.stream_existing_run(
-                    run_id=run_state.run_id
-                ):
-                    pass
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.exception(
-                    "worker %s failed run %s", self.worker_id, run_state.run_id
+                done, _ = await asyncio.wait(
+                    {execution_task, lease_lost_task},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                try:
-                    current = await self.storage.get_run(run_state.run_id)
-                    owned = (
-                        current is not None
-                        and current.lease_owner == self.worker_id
-                        and current.lease_token == run_state.lease_token
+                if lease_lost_task in done and not execution_task.done():
+                    logger.warning(
+                        "worker %s lost lease for %s; cancelling local execution",
+                        self.worker_id,
+                        run_state.run_id,
                     )
-                    if owned and current.status not in TERMINAL_STATUSES:
-                        current.status = RunStatus.FAILED
-                        current.error_code = "WORKER_ERROR"
-                        current.error_message = f"{type(exc).__name__}: {exc}"
-                        current.completed_at = utc_now()
-                        await self.storage.update_run(current)
-                    elif not owned:
-                        logger.warning(
-                            "worker %s lost lease for %s; leaving run to its new owner",
+                    execution_task.cancel()
+                    try:
+                        await execution_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.exception(
+                            "worker %s execution failed after lease loss for %s",
                             self.worker_id,
                             run_state.run_id,
                         )
-                except Exception:
-                    logger.exception(
-                        "worker failed to mark run %s failed", run_state.run_id
-                    )
+                elif execution_task.done():
+                    try:
+                        execution_task.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception(
+                            "worker %s failed run %s",
+                            self.worker_id,
+                            run_state.run_id,
+                        )
+                        await self._mark_failed_if_owned(
+                            run_state,
+                            code="WORKER_ERROR",
+                            message=f"{type(exc).__name__}: {exc}",
+                        )
+            except asyncio.CancelledError:
+                execution_task.cancel()
+                try:
+                    await execution_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                raise
             finally:
                 heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-                try:
-                    if run_state.lease_token is not None:
-                        await self.storage.release_run_lease(
-                            run_state.run_id,
-                            self.worker_id,
-                            run_state.lease_token,
-                        )
-                except Exception:
-                    logger.warning(
-                        "worker failed to release lease for %s", run_state.run_id
-                    )
+                lease_lost_task.cancel()
+                await asyncio.gather(
+                    heartbeat_task, lease_lost_task, return_exceptions=True
+                )
+                await self._release_lease(run_state)
 
-    async def _heartbeat(self, run_id: str, lease_token: str | None) -> None:
+    async def _consume(self, run_id: str) -> None:
+        async for _event in self.runtime.stream_existing_run(run_id=run_id):
+            pass
+
+    async def _mark_failed_if_owned(
+        self, run_state: RunState, *, code: str, message: str
+    ) -> None:
+        try:
+            current = await self.storage.get_run(run_state.run_id)
+            owned = (
+                current is not None
+                and current.lease_owner == self.worker_id
+                and current.lease_token == run_state.lease_token
+            )
+            if owned and current.status not in TERMINAL_STATUSES:
+                current.status = RunStatus.FAILED
+                current.error_code = code
+                current.error_message = message
+                current.completed_at = utc_now()
+                await self.storage.update_run(current)
+            elif current is not None and not owned:
+                logger.warning(
+                    "worker %s lost lease for %s; leaving run to its new owner",
+                    self.worker_id,
+                    run_state.run_id,
+                )
+        except Exception:
+            logger.exception(
+                "worker failed to mark run %s failed", run_state.run_id
+            )
+
+    async def _mark_failed(
+        self, run_state: RunState, *, code: str, message: str
+    ) -> None:
+        try:
+            current = await self.storage.get_run(run_state.run_id)
+            if current is None or current.status in TERMINAL_STATUSES:
+                return
+            current.status = RunStatus.FAILED
+            current.error_code = code
+            current.error_message = message
+            current.completed_at = utc_now()
+            await self.storage.update_run(current)
+        except Exception:
+            logger.exception(
+                "worker failed to mark run %s failed", run_state.run_id
+            )
+
+    async def _release_lease(self, run_state: RunState) -> None:
+        if run_state.lease_token is None:
+            return
+        try:
+            await self.storage.release_run_lease(
+                run_state.run_id,
+                self.worker_id,
+                run_state.lease_token,
+            )
+        except Exception:
+            logger.warning(
+                "worker failed to release lease for %s", run_state.run_id
+            )
+
+    async def _heartbeat(
+        self, run_id: str, lease_token: str | None, lease_lost: asyncio.Event
+    ) -> None:
         if lease_token is None:
-            logger.warning("worker %s claimed %s without a lease token", self.worker_id, run_id)
+            logger.warning(
+                "worker %s claimed %s without a lease token", self.worker_id, run_id
+            )
+            lease_lost.set()
             return
         while True:
             await asyncio.sleep(self.heartbeat_interval_seconds)
@@ -149,8 +280,13 @@ class RunWorker:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("worker %s failed to renew lease for %s", self.worker_id, run_id)
-                return
+                # Transient DB errors must not be treated as lease loss; retry
+                # on the next interval while the DB lease is still valid.
+                logger.exception(
+                    "worker %s failed to renew lease for %s", self.worker_id, run_id
+                )
+                continue
             if not renewed:
                 logger.warning("worker %s lost lease for %s", self.worker_id, run_id)
+                lease_lost.set()
                 return

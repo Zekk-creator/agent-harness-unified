@@ -52,6 +52,8 @@ class HarnessContainer:
                 self.storage,
                 poll_interval=self.settings.worker_poll_interval,
                 lease_seconds=self.settings.worker_lease_seconds,
+                max_concurrency=self.settings.worker_concurrency,
+                max_attempts=self.settings.worker_max_attempts,
                 heartbeat_interval_seconds=(
                     self.settings.worker_heartbeat_interval_seconds
                 ),

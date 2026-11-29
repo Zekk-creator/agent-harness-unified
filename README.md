@@ -224,6 +224,8 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
 | `HARNESS_SESSION_SINGLE_RUN` | true | 同一会话同时只允许一个活跃 run；并发创建返回 `409 SESSION_BUSY` |
 | `HARNESS_STALE_RUN_SECONDS` | 900 | 无 lease 的 RUNNING run 超过该时间由维护任务判失败 |
+| `HARNESS_WORKER_CONCURRENCY` | 4 | 每个进程并发消费的 run 数 |
+| `HARNESS_WORKER_MAX_ATTEMPTS` | 5 | 单 run 最大抢占次数，超过标记 `MAX_ATTEMPTS` |
 | `HARNESS_CONTEXT_MAX_TOKENS` | 16000 | 单次上下文预算 |
 | `HARNESS_TOOL_OUTPUT_MAX_CHARS` | 4000 | 超长输出卸载阈值 |
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
@@ -313,6 +315,9 @@ curl -X POST http://localhost:8000/v1/runs/async \
 ```
 
 - `HARNESS_WORKER_ENABLED=true` 时 `harness serve` 会启动 worker；
+- `HARNESS_WORKER_CONCURRENCY` 控制每个进程的并发消费数（默认 4）；同一会话仍受
+  `HARNESS_SESSION_SINGLE_RUN` 串行保护；
+- `HARNESS_WORKER_MAX_ATTEMPTS`（默认 5）防止 poison run 无限重试；
 - worker 用 `FOR UPDATE SKIP LOCKED` + 租约抢占 `PENDING` 或租约过期的 `RUNNING` run；
 - 每次 claim 轮换 `lease_token`（迁移 015）；heartbeat、renew、release 和 run 状态更新都校验
   token，租约被其他 worker 回收后旧 worker 写入返回 `CONCURRENCY_CONFLICT`；

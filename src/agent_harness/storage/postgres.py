@@ -790,6 +790,8 @@ class PostgresStorage(StorageBackend):
             run_meta["_budget"] = dict(run.budget)
         if run.temperature is not None:
             run_meta["_temperature"] = run.temperature
+        if run.tool_roles is not None:
+            run_meta["_tool_roles"] = list(run.tool_roles)
         if run.execution_token:
             run_meta["_execution_token"] = run.execution_token
             if run.execution_started_at is not None:
@@ -868,6 +870,8 @@ class PostgresStorage(StorageBackend):
             run_meta["_budget"] = dict(run.budget)
         if run.temperature is not None:
             run_meta["_temperature"] = run.temperature
+        if run.tool_roles is not None:
+            run_meta["_tool_roles"] = list(run.tool_roles)
         if run.execution_token:
             run_meta["_execution_token"] = run.execution_token
             if run.execution_started_at is not None:
@@ -1718,6 +1722,12 @@ class PostgresStorage(StorageBackend):
         pending_appr = meta.pop("_pending_approval_id", None)
         budget = meta.pop("_budget", None)
         temperature = meta.pop("_temperature", None)
+        tool_roles_raw = meta.pop("_tool_roles", None)
+        tool_roles = (
+            tuple(str(role) for role in tool_roles_raw)
+            if isinstance(tool_roles_raw, list)
+            else None
+        )
         execution_token = meta.pop("_execution_token", None)
         execution_started_raw = meta.pop("_execution_started_at", None)
         execution_started = (
@@ -1753,6 +1763,7 @@ class PostgresStorage(StorageBackend):
             execution_started_at=execution_started,
             attempts=int(row["attempts"]),
             budget=dict(budget) if isinstance(budget, dict) else None,
+            tool_roles=tool_roles,
         )
 
     @staticmethod

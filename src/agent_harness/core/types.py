@@ -455,6 +455,9 @@ class RunState:
     attempts: int = 0
     # 来自 AgentSpec 的预算覆盖；None 表示继承平台设置，运行时会取更小值。
     budget: dict[str, float] | None = None
+    # 创建 run 时冻结的调用方角色（与 session 角色取交集），worker/resume 使用
+    # 该快照执行工具 RBAC，避免会话创建后角色被撤销仍继续生效。
+    tool_roles: tuple[str, ...] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

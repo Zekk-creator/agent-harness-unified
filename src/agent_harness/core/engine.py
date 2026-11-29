@@ -21,6 +21,7 @@ from agent_harness.core.context import (
 )
 from agent_harness.core.errors import (
     AgentSpecError,
+    AgentSpecRoleDeniedError,
     ApprovalExpiredError,
     BudgetExceededError,
     ConcurrencyConflictError,
@@ -155,6 +156,7 @@ class AgentRuntime:
         model: str | None = None,
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
+        roles: tuple[str, ...] | None = None,
     ) -> RunState:
         """Execute a full agent run synchronously (awaiting completion or HITL pause)."""
         return await self.run_and_return(
@@ -163,6 +165,7 @@ class AgentRuntime:
             model=model,
             temperature=temperature,
             metadata=metadata,
+            roles=roles,
         )
 
     async def run_and_return(
@@ -174,6 +177,7 @@ class AgentRuntime:
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
     ) -> RunState:
         """Execute a run and directly return the persisted RunState."""
         run_id_holder: list[str] = []
@@ -184,6 +188,7 @@ class AgentRuntime:
             temperature=temperature,
             metadata=metadata,
             run_id=run_id,
+            roles=roles,
         ):
             if not run_id_holder:
                 run_id_holder.append(event.run_id)
@@ -203,6 +208,12 @@ class AgentRuntime:
         """
         self.pipeline.validate_input(user_input)
 
+    def check_session_roles(
+        self, session: Session, roles: tuple[str, ...] | None = None
+    ) -> None:
+        effective = tuple(roles) if roles is not None else tuple(session.user_roles)
+        self._check_agent_roles(session, effective)
+
     async def enqueue_run(
         self,
         *,
@@ -212,12 +223,17 @@ class AgentRuntime:
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
     ) -> RunState:
         """把 run 放入 PENDING 队列，由后台 worker 执行。"""
         self.validate_input(user_input)
         session = await self.storage.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
+        effective_roles = (
+            tuple(roles) if roles is not None else tuple(session.user_roles)
+        )
+        self._check_agent_roles(session, effective_roles)
         vault = await self._load_vault(session)
         safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
@@ -229,6 +245,7 @@ class AgentRuntime:
             input_text=safe_user_input,
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
+            tool_roles=effective_roles,
         )
         run_state = await self.storage.create_run(
             run_state, single_active=self.settings.session_single_run
@@ -294,6 +311,7 @@ class AgentRuntime:
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
+        roles: tuple[str, ...] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Start a new run on an existing session and stream lifecycle/token events."""
         self.validate_input(user_input)
@@ -301,6 +319,10 @@ class AgentRuntime:
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
 
+        effective_roles = (
+            tuple(roles) if roles is not None else tuple(session.user_roles)
+        )
+        self._check_agent_roles(session, effective_roles)
         vault = await self._load_vault(session)
         safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
@@ -312,6 +334,7 @@ class AgentRuntime:
             input_text=safe_user_input,
             metadata=dict(metadata or {}),
             budget=self._resolve_budget(session),
+            tool_roles=effective_roles,
         )
         run_state = await self.storage.create_run(
             run_state, single_active=self.settings.session_single_run
@@ -698,12 +721,18 @@ class AgentRuntime:
                     len(recovered),
                     run_state.run_id,
                 )
+        tool_roles = (
+            run_state.tool_roles
+            if run_state.tool_roles is not None
+            else session.user_roles
+        )
+        self._check_agent_roles(session, tool_roles)
         tool_context = ToolContext(
             session_id=run_state.session_id,
             run_id=run_state.run_id,
             tenant_id=session.tenant_id,
             user_id=session.user_id,
-            roles=session.user_roles,
+            roles=tuple(tool_roles),
             pii_vault=vault,
         )
 
@@ -1453,6 +1482,22 @@ class AgentRuntime:
             else:
                 break
         return count
+
+    @staticmethod
+    def _check_agent_roles(session: Session, roles: tuple[str, ...]) -> None:
+        if not session.agent_id:
+            return
+        spec = session.agent_spec.get("spec") if isinstance(session.agent_spec, dict) else None
+        required = spec.get("required_roles") if isinstance(spec, dict) else None
+        if required and not set(str(role) for role in required).intersection(roles):
+            raise AgentSpecRoleDeniedError(
+                f"AgentSpec '{session.agent_id}@{session.agent_version}' requires "
+                f"one of roles {list(required)}",
+                details={
+                    "agent_id": session.agent_id,
+                    "required_roles": list(required),
+                },
+            )
 
     @staticmethod
     def _agent_resolved(session: Session) -> dict[str, Any]:

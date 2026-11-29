@@ -63,6 +63,28 @@ from agent_harness.server.schemas import (
 
 logger = logging.getLogger("agent_harness.server")
 
+# User-controlled metadata must never be able to forge harness-internal state
+# such as compaction instructions, budgets, trace ids or the resume lock.
+_RESERVED_SESSION_METADATA = {"compacted_summary", "compacted_message_ids"}
+_RESERVED_RUN_METADATA = {
+    "trace_id",
+    "tool_fingerprints",
+    "_budget",
+    "_temperature",
+    "_pending_tool_calls",
+    "_pending_approval_id",
+    "_execution_token",
+    "_execution_started_at",
+}
+
+
+def _sanitize_metadata(metadata: dict[str, Any], reserved: set[str]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in reserved and not key.startswith("_harness_")
+    }
+
 
 def create_app(container: HarnessContainer | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
@@ -165,6 +187,20 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if principal:
             return str(principal["tenant_id"])
         return request.headers.get("X-Tenant-Id")
+
+    def effective_session_roles(
+        session: Session, request: Request
+    ) -> tuple[str, ...] | None:
+        """Intersect the session snapshot with the caller's current roles.
+
+        None means "use the session roles as-is" (dev/CLI); an empty tuple means
+        the caller has lost every role the session was created with.
+        """
+        principal = request_principal(request)
+        if principal is None:
+            return None
+        caller_roles = set(principal.get("roles", ()))
+        return tuple(role for role in session.user_roles if role in caller_roles)
 
     def require_agent_admin(request: Request) -> None:
         """Admin publish/disable endpoints; dev mode (no auth configured) is open."""
@@ -605,7 +641,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return response
         finally:
             route = request.scope.get("route")
-            path = getattr(route, "path", None) or request.url.path
+            # Unmatched paths must not become unbounded Prometheus labels.
+            path = getattr(route, "path", None) or "__unmatched__"
             labels = {"method": request.method, "path": path}
             METRICS.inc(
                 "harness_http_requests_total",
@@ -931,7 +968,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             user_id=user_id,
             title=title,
             user_roles=user_roles,
-            metadata=req.metadata,
+            metadata=_sanitize_metadata(req.metadata, _RESERVED_SESSION_METADATA),
             **session_fields,
         )
         with tenant_context(session.tenant_id):
@@ -1022,10 +1059,19 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
+        req = req.model_copy(
+            update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
+        )
+        effective_roles = effective_session_roles(session, request)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
             rendered = await app_container.runtime.render_run_state(existing)
             return rendered.to_dict()
+        try:
+            app_container.runtime.check_session_roles(session, effective_roles)
+        except Exception:
+            await cleanup_unused_idempotency(request, session, reserved_run_id)
+            raise
         try:
             run_state = await app_container.runtime.enqueue_run(
                 session_id=req.session_id,
@@ -1034,6 +1080,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 temperature=req.temperature,
                 metadata=req.metadata,
                 run_id=reserved_run_id,
+                roles=effective_roles,
             )
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
@@ -1047,6 +1094,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
+        req = req.model_copy(
+            update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
+        )
+        effective_roles = effective_session_roles(session, request)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
             if existing.status not in {
@@ -1061,6 +1112,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             rendered = await app_container.runtime.render_run_state(existing)
             return rendered.to_dict()
         try:
+            app_container.runtime.check_session_roles(session, effective_roles)
+        except Exception:
+            await cleanup_unused_idempotency(request, session, reserved_run_id)
+            raise
+        try:
             run_state = await app_container.runtime.run_and_return(
                 session_id=req.session_id,
                 user_input=req.input,
@@ -1068,6 +1124,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 temperature=req.temperature,
                 metadata=req.metadata,
                 run_id=reserved_run_id,
+                roles=effective_roles,
             )
         except Exception:
             await cleanup_unused_idempotency(request, session, reserved_run_id)
@@ -1080,6 +1137,10 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         ensure_no_spec_override(session, req)
         app_container.runtime.validate_input(req.input)
         await enforce_run_quota(session.tenant_id)
+        req = req.model_copy(
+            update={"metadata": _sanitize_metadata(req.metadata, _RESERVED_RUN_METADATA)}
+        )
+        effective_roles = effective_session_roles(session, request)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
             if existing.status not in {
@@ -1093,6 +1154,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return StreamingResponse(
                 idempotent_replay(existing), media_type="text/event-stream"
             )
+        try:
+            app_container.runtime.check_session_roles(session, effective_roles)
+        except Exception:
+            await cleanup_unused_idempotency(request, session, reserved_run_id)
+            raise
 
         async def event_generator() -> AsyncIterator[str]:
             with tenant_context(session.tenant_id):
@@ -1104,6 +1170,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         temperature=req.temperature,
                         metadata=req.metadata,
                         run_id=reserved_run_id,
+                        roles=effective_roles,
                     ):
                         yield event.to_sse()
                 finally:

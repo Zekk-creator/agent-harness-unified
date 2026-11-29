@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,6 +46,7 @@ class HarnessContainer:
     otel_tracer: Any | None = None
 
     async def startup(self) -> None:
+        logging.getLogger("agent_harness").setLevel(self.settings.log_level)
         await self.storage.initialize()
         if self.settings.worker_enabled:
             self.worker = RunWorker(

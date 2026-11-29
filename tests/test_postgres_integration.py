@@ -977,6 +977,24 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 created = await app_storage.create_session(
                     Session(tenant_id="tenant-a", title="app-a")
                 )
+                app_run = await app_storage.create_run_with_input(
+                    RunState(
+                        session_id=created.session_id,
+                        status=RunStatus.PENDING,
+                    ),
+                    Message(role=Role.USER, content="[PHONE_1]"),
+                    {"forward_map": {"13812345678": "[PHONE_1]"}},
+                    single_active=True,
+                )
+                app_messages = await app_storage.list_messages(
+                    created.session_id
+                )
+                self.assertEqual(len(app_messages), 1)
+                self.assertEqual(app_messages[0].run_id, app_run.run_id)
+                self.assertEqual(
+                    (await app_storage.get_session(created.session_id)).pii_vault,
+                    {"forward_map": {"13812345678": "[PHONE_1]"}},
+                )
             with tenant_context("tenant-a"):
                 self.assertIsNotNone(
                     await app_storage.get_session(created.session_id)

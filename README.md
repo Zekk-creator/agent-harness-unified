@@ -61,7 +61,8 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001–018（015 租约 fencing，016 快照，017 租户白名单，018 DB Agent 目录）
+├── migrations/                  # 001–018（015 租约 fencing，016 快照，017 白名单，018 DB 目录）；
+│                                # 另有 harness_schema_migrations 由 migrate 自动创建/校验
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -80,7 +81,7 @@ agent-harness-unified/
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
 ├── examples/agents/             # AgentSpec entry point 示例
-└── tests/                       # 146 项测试（含真实 PostgreSQL 集成、迁移重放、租约 fencing）
+└── tests/                       # 含真实 PostgreSQL 集成、迁移跟踪/校验、并发与安全回归
 ```
 
 ## 快速开始
@@ -94,7 +95,8 @@ docker compose up --build -d
 ```
 
 镜像使用 `uv.lock` 冻结依赖、以非 root 用户运行，并带健康检查；compose 会在 API 启动前
-执行 `harness-migrate` 服务，已有数据卷升级时也会重放 migration（migration 必须保持幂等）。
+执行 `harness-migrate` 服务；已应用 migration 按 filename+checksum 记录在
+`harness_schema_migrations`，重复启动只应用新增文件，已应用文件被修改会报错。
 
 国内网络如果拉取 PyPI 超时，可以覆盖构建参数：
 
@@ -244,6 +246,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
 | `HARNESS_JWT_ENABLED` | false | 启用用户级 JWT/OIDC 验签 |
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |
+| `HARNESS_LOG_LEVEL` | INFO | `harness serve` 及容器启动时应用的应用日志级别 |
 
 ## HTTP & SSE
 
@@ -706,7 +709,8 @@ python scripts/load_test.py --base-url http://127.0.0.1:8000 \
 ```
 
 自动化回归包含：并发 run、worker 租约独占/过期回收/旧 worker fencing、provider 故障失败状态、
-run 级消息上下文、AgentSpec 契约/发现/CLI、DB Agent 目录/管理 API、租户白名单、快照审计、迁移重放。
+run 级消息上下文、AgentSpec 契约/发现/CLI、DB Agent 目录/管理 API、租户白名单、快照审计、
+迁移跟踪/校验、单活跃 run、审批 IDOR、跨 run tool id、工具输出信任边界、角色撤销等。
 
 ## 测试
 
@@ -723,6 +727,7 @@ uv run ruff check src tests
 
 `harness_sessions`、`harness_runs`、`harness_messages`、`harness_checkpoints`、
 `harness_approvals`、`harness_trace_spans`、`harness_artifacts`、`harness_tool_invocations`、`harness_api_keys`、
+`harness_schema_migrations`（migrate 管理）、
 `harness_tenant_quotas`、`harness_tenant_usage`、`harness_tenant_agents`、`harness_agent_specs`、
 `harness_rate_limit_windows`、`harness_idempotency_keys`。
 
@@ -758,8 +763,9 @@ uv run ruff check src tests
   生产环境应开启 `HARNESS_AUTH_REQUIRED=true`。
 - 高危工具的保证是 **at-most-once**：`started` 状态不会重放，宁可返回“结果未知”也不重复执行。
   需要精确恢复结果时，业务工具应使用 `ctx.idempotency_key` 做幂等/对账。
-- 审批记录区分申请人/审批人并禁止自审；工具执行上下文仍取会话用户，不以审批人身份执行。
-- token 估算为启发式，最终以 provider 返回的 usage 为准。
+- 审批记录区分申请人/审批人并禁止自审；工具执行角色取 run 创建时
+  （session 角色 ∩ 调用方当前角色）的快照，不以审批人角色提权。
+- token 估算为启发式；provider 返回 usage 时以 usage 为准，缺失时用上下文/输出启发式兜底。
 - Run 取消是协作式的：无法中断一个正在进行的 provider/tool 调用，只能在其返回后停止下一步；
   后台 worker 已独立，但一次 run 仍由单个 worker 进程执行。
 - 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回

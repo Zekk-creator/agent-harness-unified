@@ -60,10 +60,14 @@ class InMemoryStorage(StorageBackend):
             self._messages.setdefault(stored.session_id, [])
             return copy.deepcopy(stored)
 
-    async def get_session(self, session_id: str) -> Session | None:
+    async def get_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> Session | None:
         async with self._lock:
             sess = self._sessions.get(session_id)
-            return copy.deepcopy(sess) if sess else None
+            if sess is None or (tenant_id is not None and sess.tenant_id != tenant_id):
+                return None
+            return copy.deepcopy(sess)
 
     async def list_sessions(
         self, *, tenant_id: str | None = None, user_id: str | None = None, limit: int = 50
@@ -168,9 +172,19 @@ class InMemoryStorage(StorageBackend):
         return artifact_id
 
     async def read_artifact(
-        self, artifact_id: str, session_id: str, offset: int, limit: int
+        self,
+        artifact_id: str,
+        session_id: str,
+        offset: int,
+        limit: int,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[str, int] | None:
         async with self._lock:
+            if tenant_id is not None:
+                session = self._sessions.get(session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return None
             content = self._artifacts.get((session_id, artifact_id))
         if content is None:
             return None
@@ -196,9 +210,19 @@ class InMemoryStorage(StorageBackend):
             return [copy.deepcopy(m) for m in self._messages.get(session_id, [])]
 
     async def list_messages_page(
-        self, session_id: str, limit: int, before_seq: int | None = None
+        self,
+        session_id: str,
+        limit: int,
+        before_seq: int | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[list[Message], bool]:
         async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                return [], False
+            if tenant_id is not None and session.tenant_id != tenant_id:
+                return [], False
             items = list(self._messages.get(session_id, []))
             if before_seq is not None:
                 items = [
@@ -237,8 +261,13 @@ class InMemoryStorage(StorageBackend):
             session.updated_at = utc_now()
             return True
 
-    async def delete_session(self, session_id: str) -> bool:
+    async def delete_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> bool:
         async with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or (tenant_id is not None and session.tenant_id != tenant_id):
+                return False
             return self._delete_session_locked(session_id)
 
     def _delete_session_locked(self, session_id: str) -> bool:
@@ -354,10 +383,18 @@ class InMemoryStorage(StorageBackend):
             self._runs[updated.run_id] = updated
             return copy.deepcopy(updated)
 
-    async def get_run(self, run_id: str) -> RunState | None:
+    async def get_run(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> RunState | None:
         async with self._lock:
             run = self._runs.get(run_id)
-            return copy.deepcopy(run) if run else None
+            if run is None:
+                return None
+            if tenant_id is not None:
+                session = self._sessions.get(run.session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return None
+            return copy.deepcopy(run)
 
     async def get_idempotency_record(
         self, tenant_id: str, scope: str, idempotency_key: str
@@ -529,8 +566,17 @@ class InMemoryStorage(StorageBackend):
             ckpts.sort(key=lambda c: c.step)
             self._checkpoints[checkpoint.run_id] = ckpts
 
-    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+    async def list_checkpoints(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[Checkpoint]:
         async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return []
+            if tenant_id is not None:
+                session = self._sessions.get(run.session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return []
             return [copy.deepcopy(c) for c in self._checkpoints.get(run_id, [])]
 
     async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None:
@@ -544,16 +590,33 @@ class InMemoryStorage(StorageBackend):
             self._approvals[stored.approval_id] = stored
             return copy.deepcopy(stored)
 
-    async def get_approval(self, approval_id: str) -> ApprovalRequest | None:
+    async def get_approval(
+        self, approval_id: str, *, tenant_id: str | None = None
+    ) -> ApprovalRequest | None:
         async with self._lock:
             item = self._approvals.get(approval_id)
-            return copy.deepcopy(item) if item else None
+            if item is None:
+                return None
+            if tenant_id is not None:
+                session = self._sessions.get(item.session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return None
+            return copy.deepcopy(item)
 
-    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]:
+    async def list_approvals(
+        self, *, run_id: str | None = None, tenant_id: str | None = None
+    ) -> list[ApprovalRequest]:
         async with self._lock:
             items = list(self._approvals.values())
             if run_id is not None:
                 items = [a for a in items if a.run_id == run_id]
+            if tenant_id is not None:
+                items = [
+                    a
+                    for a in items
+                    if (session := self._sessions.get(a.session_id)) is not None
+                    and session.tenant_id == tenant_id
+                ]
             items.sort(key=lambda a: a.created_at)
             return [copy.deepcopy(a) for a in items]
 
@@ -604,6 +667,15 @@ class InMemoryStorage(StorageBackend):
         async with self._lock:
             self._spans.setdefault(span.run_id, []).append(copy.deepcopy(span))
 
-    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]:
+    async def list_trace_spans(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[TraceSpan]:
         async with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return []
+            if tenant_id is not None:
+                session = self._sessions.get(run.session_id)
+                if session is None or session.tenant_id != tenant_id:
+                    return []
             return [copy.deepcopy(s) for s in self._spans.get(run_id, [])]

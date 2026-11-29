@@ -86,8 +86,11 @@ class RuntimeSettings:
     secret_key: str = ""
     vault_key_id: str = "v1"
     previous_secret_keys: dict[str, str] = field(default_factory=dict)
+    kms_provider: str = "http"
     kms_url: str = ""
     kms_token: str = ""
+    kms_aws_key_id: str = ""
+    kms_aws_region: str = ""
     kms_timeout_seconds: float = 5.0
     enable_pii_redaction: bool = True
     enable_summary_compaction: bool = True
@@ -206,8 +209,11 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             secret_key=os.getenv("HARNESS_SECRET_KEY", ""),
             vault_key_id=os.getenv("HARNESS_VAULT_KEY_ID", "v1"),
             previous_secret_keys=_env_json_dict("HARNESS_VAULT_PREVIOUS_KEYS"),
+            kms_provider=os.getenv("HARNESS_KMS_PROVIDER", "http").strip().lower(),
             kms_url=os.getenv("HARNESS_KMS_URL", ""),
             kms_token=os.getenv("HARNESS_KMS_TOKEN", ""),
+            kms_aws_key_id=os.getenv("HARNESS_KMS_AWS_KEY_ID", ""),
+            kms_aws_region=os.getenv("HARNESS_KMS_AWS_REGION", ""),
             kms_timeout_seconds=_env_float("HARNESS_KMS_TIMEOUT_SECONDS", 5.0),
             enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
             enable_summary_compaction=_env_bool("HARNESS_ENABLE_SUMMARY_COMPACTION", True),

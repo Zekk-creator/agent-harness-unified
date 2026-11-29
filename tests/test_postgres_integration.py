@@ -401,5 +401,134 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_rls_policies_isolate_non_owner_role(self) -> None:
+        session_a = await self.storage.create_session(
+            Session(tenant_id="tenant-a", title="rls-a")
+        )
+        session_b = await self.storage.create_session(
+            Session(tenant_id="tenant-b", title="rls-b")
+        )
+        run_a = await self.storage.create_run(
+            RunState(session_id=session_a.session_id, status=RunStatus.PENDING)
+        )
+        await self.storage.create_run(
+            RunState(session_id=session_b.session_id, status=RunStatus.PENDING)
+        )
+
+        admin = await asyncpg.connect(self.dsn)
+        role = f"harness_rls_{uuid.uuid4().hex[:8]}"
+        try:
+            await admin.execute(f'CREATE ROLE "{role}" NOLOGIN')
+            await admin.execute(
+                f'GRANT USAGE ON SCHEMA "{self.schema}" TO "{role}"'
+            )
+            await admin.execute(
+                f'GRANT SELECT ON ALL TABLES IN SCHEMA "{self.schema}" TO "{role}"'
+            )
+            await admin.execute(f'SET ROLE "{role}"')
+            await admin.execute(f'SET search_path TO "{self.schema}"')
+
+            await admin.execute("SELECT set_config('app.tenant_id', 'tenant-a', false)")
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_sessions"), 1
+            )
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_runs"), 1
+            )
+            self.assertEqual(
+                await admin.fetchval(
+                    "SELECT session_id FROM harness_sessions"
+                ),
+                session_a.session_id,
+            )
+            self.assertEqual(
+                await admin.fetchval(
+                    "SELECT run_id FROM harness_runs"
+                ),
+                run_a.run_id,
+            )
+
+            await admin.execute("SELECT set_config('app.tenant_id', 'tenant-b', false)")
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_sessions"), 1
+            )
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_runs"), 1
+            )
+
+            await admin.execute("SELECT set_config('app.tenant_id', 'tenant-missing', false)")
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_sessions"), 0
+            )
+            self.assertEqual(
+                await admin.fetchval("SELECT COUNT(*) FROM harness_runs"), 0
+            )
+        finally:
+            try:
+                await admin.execute("RESET ROLE")
+            except Exception:
+                pass
+            try:
+                await admin.execute(f'DROP ROLE IF EXISTS "{role}"')
+            except Exception:
+                pass
+            await admin.close()
+
+    async def test_storage_reads_are_tenant_scoped(self) -> None:
+        session_a = await self.storage.create_session(
+            Session(tenant_id="tenant-a", title="scoped-a")
+        )
+        await self.storage.create_session(
+            Session(tenant_id="tenant-b", title="scoped-b")
+        )
+        run_a = await self.storage.create_run(
+            RunState(session_id=session_a.session_id, status=RunStatus.PENDING)
+        )
+        approval = await self.storage.create_approval(
+            ApprovalRequest(
+                run_id=run_a.run_id,
+                session_id=session_a.session_id,
+                step=1,
+                tool_call_id="call-a",
+                tool_name="danger",
+                arguments={},
+                risk_level=RiskLevel.HIGH,
+                requester_id="u1",
+            )
+        )
+        self.assertIsNotNone(
+            await self.storage.get_session(session_a.session_id, tenant_id="tenant-a")
+        )
+        self.assertIsNone(
+            await self.storage.get_session(session_a.session_id, tenant_id="tenant-b")
+        )
+        self.assertIsNotNone(
+            await self.storage.get_run(run_a.run_id, tenant_id="tenant-a")
+        )
+        self.assertIsNone(
+            await self.storage.get_run(run_a.run_id, tenant_id="tenant-b")
+        )
+        self.assertIsNotNone(
+            await self.storage.get_approval(approval.approval_id, tenant_id="tenant-a")
+        )
+        self.assertIsNone(
+            await self.storage.get_approval(approval.approval_id, tenant_id="tenant-b")
+        )
+        self.assertEqual(
+            await self.storage.list_approvals(tenant_id="tenant-b"), []
+        )
+        tenant_approvals = await self.storage.list_approvals(tenant_id="tenant-a")
+        self.assertEqual(
+            tenant_approvals[0].approval_id,
+            approval.approval_id,
+        )
+        self.assertEqual(
+            await self.storage.list_messages_page(
+                session_a.session_id, 50, tenant_id="tenant-b"
+            ),
+            ([], False),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,9 @@ class StorageBackend(ABC):
     async def create_session(self, session: Session) -> Session: ...
 
     @abstractmethod
-    async def get_session(self, session_id: str) -> Session | None: ...
+    async def get_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> Session | None: ...
 
     @abstractmethod
     async def list_sessions(
@@ -70,13 +72,17 @@ class StorageBackend(ABC):
     async def update_run(self, run: RunState, *, expected_version: int | None = None) -> RunState: ...
 
     @abstractmethod
-    async def get_run(self, run_id: str) -> RunState | None: ...
+    async def get_run(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> RunState | None: ...
 
     @abstractmethod
     async def save_checkpoint(self, checkpoint: Checkpoint) -> None: ...
 
     @abstractmethod
-    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]: ...
+    async def list_checkpoints(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[Checkpoint]: ...
 
     @abstractmethod
     async def get_latest_checkpoint(self, run_id: str) -> Checkpoint | None: ...
@@ -86,10 +92,14 @@ class StorageBackend(ABC):
     async def create_approval(self, approval: ApprovalRequest) -> ApprovalRequest: ...
 
     @abstractmethod
-    async def get_approval(self, approval_id: str) -> ApprovalRequest | None: ...
+    async def get_approval(
+        self, approval_id: str, *, tenant_id: str | None = None
+    ) -> ApprovalRequest | None: ...
 
     @abstractmethod
-    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]: ...
+    async def list_approvals(
+        self, *, run_id: str | None = None, tenant_id: str | None = None
+    ) -> list[ApprovalRequest]: ...
 
     @abstractmethod
     async def expire_pending_approvals(
@@ -106,7 +116,9 @@ class StorageBackend(ABC):
     async def save_trace_span(self, span: TraceSpan) -> None: ...
 
     @abstractmethod
-    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]: ...
+    async def list_trace_spans(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[TraceSpan]: ...
 
     # --- Vault key rotation ---
     @abstractmethod
@@ -121,11 +133,18 @@ class StorageBackend(ABC):
 
     # --- Data lifecycle ---
     @abstractmethod
-    async def delete_session(self, session_id: str) -> bool: ...
+    async def delete_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> bool: ...
 
     @abstractmethod
     async def list_messages_page(
-        self, session_id: str, limit: int, before_seq: int | None = None
+        self,
+        session_id: str,
+        limit: int,
+        before_seq: int | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[list[Message], bool]: ...
 
     @abstractmethod

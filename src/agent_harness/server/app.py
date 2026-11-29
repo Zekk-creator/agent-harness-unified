@@ -100,10 +100,12 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return request.headers.get("X-Tenant-Id")
 
     async def get_session_for_request(session_id: str, request: Request):
-        session = await app_container.storage.get_session(session_id)
+        tenant = request_tenant(request)
+        session = await app_container.storage.get_session(
+            session_id, tenant_id=tenant
+        )
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
-        tenant = request_tenant(request)
         if tenant and session.tenant_id != tenant:
             # 不区分“不存在”和“无权限”，避免租户探测
             raise NotFoundError(f"Session '{session_id}' not found")
@@ -118,7 +120,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         return session
 
     async def get_run_for_request(run_id: str, request: Request):
-        run_state = await app_container.storage.get_run(run_id)
+        tenant = request_tenant(request)
+        run_state = await app_container.storage.get_run(run_id, tenant_id=tenant)
         if run_state is None:
             raise NotFoundError(f"Run '{run_id}' not found")
         await get_session_for_request(run_state.session_id, request)
@@ -639,7 +642,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         if limit < 1 or limit > 200:
             raise HarnessError("limit must be between 1 and 200", code="INVALID_ARGUMENTS")
         messages, has_more = await app_container.storage.list_messages_page(
-            session_id, limit, before_seq
+            session_id, limit, before_seq, tenant_id=request_tenant(request)
         )
         next_before_seq = (
             messages[0].seq_no if has_more and messages and messages[0].seq_no else None
@@ -653,7 +656,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str, request: Request) -> dict[str, Any]:
         await get_session_for_request(session_id, request)
-        deleted = await app_container.storage.delete_session(session_id)
+        deleted = await app_container.storage.delete_session(
+            session_id, tenant_id=request_tenant(request)
+        )
         if not deleted:
             raise NotFoundError(f"Session '{session_id}' not found")
         return {"session_id": session_id, "deleted": True}
@@ -806,13 +811,17 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.get("/v1/runs/{run_id}/checkpoints")
     async def list_checkpoints(run_id: str, request: Request) -> dict[str, Any]:
         await get_run_for_request(run_id, request)
-        ckpts = await app_container.storage.list_checkpoints(run_id)
+        ckpts = await app_container.storage.list_checkpoints(
+            run_id, tenant_id=request_tenant(request)
+        )
         return {"run_id": run_id, "checkpoints": [c.to_dict() for c in ckpts]}
 
     @app.get("/v1/runs/{run_id}/traces")
     async def list_traces(run_id: str, request: Request) -> dict[str, Any]:
         await get_run_for_request(run_id, request)
-        spans = await app_container.storage.list_trace_spans(run_id)
+        spans = await app_container.storage.list_trace_spans(
+            run_id, tenant_id=request_tenant(request)
+        )
         return {"run_id": run_id, "spans": [s.to_dict() for s in spans]}
 
     # --- Approvals (HITL) ---
@@ -825,7 +834,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         await app_container.storage.expire_pending_approvals(
             utc_now(), app_container.settings.runtime.approval_escalation_seconds
         )
-        items = await app_container.storage.list_approvals(run_id=run_id)
+        items = await app_container.storage.list_approvals(
+            run_id=run_id, tenant_id=request_tenant(request)
+        )
         tenant = request_tenant(request)
         if tenant:
             filtered = []
@@ -845,7 +856,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         await app_container.storage.expire_pending_approvals(
             utc_now(), app_container.settings.runtime.approval_escalation_seconds
         )
-        approval = await app_container.storage.get_approval(approval_id)
+        approval = await app_container.storage.get_approval(
+            approval_id, tenant_id=request_tenant(request)
+        )
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
         if approval.status == ApprovalStatus.EXPIRED:
@@ -867,7 +880,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.get("/v1/approvals/{approval_id}/preview")
     async def preview_approval(approval_id: str, request: Request) -> dict[str, Any]:
-        approval = await app_container.storage.get_approval(approval_id)
+        approval = await app_container.storage.get_approval(
+            approval_id, tenant_id=request_tenant(request)
+        )
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
         await get_run_for_request(approval.run_id, request)

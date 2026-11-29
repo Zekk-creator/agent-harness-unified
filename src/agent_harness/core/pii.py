@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent_harness.core.kms import EnvelopeKeyProvider
+
 from cryptography.fernet import Fernet, InvalidToken
 
 
@@ -73,6 +75,11 @@ def _fernet_from_secret(secret: str) -> Fernet:
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
+def _fernet_from_bytes(data_key: bytes) -> Fernet:
+    digest = hashlib.sha256(data_key).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
 class VaultCipher:
     """会话 PII vault 的落盘加密（Fernet），支持 keyring 与轮换。
 
@@ -83,6 +90,8 @@ class VaultCipher:
 
     ENCRYPTED_KEY = "__vault_enc__"
     KEY_ID = "__key_id__"
+    WRAPPED_KEY = "__kms_wrapped_key__"
+    KMS_PROVIDER = "__kms_provider__"
 
     def __init__(
         self,
@@ -91,11 +100,15 @@ class VaultCipher:
         key_id: str = "v1",
         previous_keys: dict[str, str] | None = None,
         kms_provider: HttpKMSKeyProvider | None = None,
+        envelope_provider: EnvelopeKeyProvider | None = None,
     ) -> None:
         self.key_id = key_id or "v1"
         self._kms_provider = kms_provider
+        self._envelope_provider = envelope_provider
         self._fernets: dict[str, Fernet] = {}
-        self._active_secret_present = bool(secret_key) or kms_provider is not None
+        self._active_secret_present = (
+            bool(secret_key) or kms_provider is not None or envelope_provider is not None
+        )
         if secret_key:
             self._fernets[self.key_id] = _fernet_from_secret(secret_key)
         for old_key_id, old_secret in (previous_keys or {}).items():
@@ -120,6 +133,19 @@ class VaultCipher:
     def encrypt(self, vault: dict[str, Any]) -> dict[str, Any]:
         if not self.enabled or not vault:
             return vault
+        if self._envelope_provider is not None:
+            data_key, wrapped_key = self._envelope_provider.generate_data_key(
+                self.key_id
+            )
+            fernet = _fernet_from_bytes(data_key)
+            payload = json.dumps(vault, ensure_ascii=False).encode("utf-8")
+            token = fernet.encrypt(payload).decode("ascii")
+            return {
+                self.ENCRYPTED_KEY: token,
+                self.KEY_ID: self.key_id,
+                self.WRAPPED_KEY: base64.b64encode(wrapped_key).decode("ascii"),
+                self.KMS_PROVIDER: self._envelope_provider.name,
+            }
         fernet = self._fernet_for(self.key_id)
         if fernet is None:
             raise ValueError(
@@ -136,6 +162,27 @@ class VaultCipher:
         if not token:
             # 兼容未加密的历史数据
             return dict(stored)
+
+        if stored.get(self.WRAPPED_KEY):
+            if self._envelope_provider is None:
+                raise ValueError(
+                    "PII vault was encrypted by a native KMS adapter, but no "
+                    "envelope provider is configured"
+                )
+            try:
+                wrapped_key = base64.b64decode(str(stored[self.WRAPPED_KEY]))
+                data_key = self._envelope_provider.decrypt_data_key(
+                    wrapped_key, str(stored.get(self.KEY_ID) or self.key_id)
+                )
+                decrypted = _fernet_from_bytes(data_key).decrypt(
+                    str(token).encode("ascii")
+                )
+                data = json.loads(decrypted.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception as exc:
+                raise ValueError(
+                    f"failed to decrypt PII vault with native KMS: {exc}"
+                ) from exc
 
         key_id = stored.get(self.KEY_ID)
         candidates: list[str]

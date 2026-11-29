@@ -16,6 +16,8 @@
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
 - **可靠性**：worker 租约 heartbeat、幂等/限流记录后台清理、审批后台过期、
   审批创建/决策 Webhook 通知（best-effort）。
+- **租户隔离**：关键 storage 查询带 tenant 条件；PostgreSQL RLS 策略作为第二道防线；
+  KMS 支持 HTTP 密钥服务与 AWS KMS envelope 加密。
 - **开发者体验**：Python SDK、entry-point 工具插件示例、负载/混沌测试回归。
 - **指标**：`GET /metrics` 暴露 Prometheus 文本指标（HTTP、run、tool、token、配额拒绝、
   worker 抢占、幂等 replay），无第三方依赖。
@@ -54,7 +56,7 @@
 
 ```text
 agent-harness-unified/
-├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引 / 013 审批流
+├── migrations/                  # 001 初始化 / 002 消息 seq / 003 工具治理 / 004 PII vault / 005 工件 / 006 调用流水 / 007 API Key / 008 取消 / 009 配额 / 010 幂等 / 011 Worker 租约 / 012 数据生命周期索引 / 013 审批流 / 014 RLS 租户隔离
 ├── src/agent_harness/
 │   ├── config.py                # 环境变量 / .env 类型化配置
 │   ├── cli.py                   # serve / migrate / run / doctor
@@ -70,7 +72,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 98 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 104 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -478,6 +480,32 @@ async def sync_order(order_id: str) -> dict[str, str]:
     ...
 ```
 
+## 租户隔离与 RLS
+
+两层防护：
+
+1. **存储查询**：session/run/messages/approvals/checkpoints/traces/artifacts 等读取支持
+   `tenant_id=` 条件；API 对请求租户传入该条件，跨租户直接返回 404。
+2. **PostgreSQL RLS**：`014_rls_tenant_isolation.sql` 对 13 张表启用 Row-Level Security，
+   策略读取 `current_setting('app.tenant_id', true)`。
+   - 迁移不 `FORCE` RLS，表 owner 仍可跑迁移/维护；
+   - **生产 API 应使用非 owner 数据库角色**，并每个请求执行：
+     ```sql
+     SET app.tenant_id = '<tenant>';
+     ```
+   - worker 需要 `BYPASSRLS` 角色或按租户切换 context，否则 RLS 会阻止跨租户 claim；
+   - 当前仓库默认开发角色是 owner，生产部署需要显式创建受限角色。
+
+## KMS
+
+- `HARNESS_KMS_PROVIDER=http`：通用 HTTP 契约 `GET /keys/{key_id}`；
+- `HARNESS_KMS_PROVIDER=aws`：AWS KMS envelope encryption：
+  - 每次写入调用 `GenerateDataKey` 生成数据密钥；
+  - vault 用数据密钥加密，KMS 包裹的数据密钥随密文保存；
+  - 读取时 `Decrypt` 解包数据密钥，再解 vault；
+  - 需要 `pip install boto3`，配置 `HARNESS_KMS_AWS_KEY_ID` / `HARNESS_KMS_AWS_REGION`；
+- 旧的 secret/Fernet 密文保持兼容，按 `__vault_enc__`/`__key_id__` 读取。
+
 ## Python SDK / 插件 / 负载测试
 
 ### Python SDK
@@ -558,6 +586,8 @@ uv run ruff check src tests
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
 - Python SDK 目前是同步客户端；插件通过 entry point 加载，插件本身需要安装在运行环境里。
+- RLS 策略需要非 owner 数据库角色才生效；当前开发默认 owner 会绕过策略。
+- AWS KMS adapter 需要额外安装 boto3；HTTP KMS 契约仍是默认路径。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
 - 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。

@@ -142,7 +142,9 @@ class PostgresStorage(StorageBackend):
             )
         return session
 
-    async def get_session(self, session_id: str) -> Session | None:
+    async def get_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> Session | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -151,8 +153,10 @@ class PostgresStorage(StorageBackend):
                        allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
                 FROM harness_sessions
                 WHERE session_id = $1
+                  AND ($2::text IS NULL OR tenant_id = $2)
                 """,
                 session_id,
+                tenant_id,
             )
         return self._row_to_session(row) if row else None
 
@@ -381,18 +385,28 @@ class PostgresStorage(StorageBackend):
         return artifact_id
 
     async def read_artifact(
-        self, artifact_id: str, session_id: str, offset: int, limit: int
+        self,
+        artifact_id: str,
+        session_id: str,
+        offset: int,
+        limit: int,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[str, int] | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT content
-                FROM harness_artifacts
-                WHERE artifact_id = $1 AND session_id = $2
+                SELECT a.content
+                FROM harness_artifacts a
+                JOIN harness_sessions s ON s.session_id = a.session_id
+                WHERE a.artifact_id = $1
+                  AND a.session_id = $2
+                  AND ($3::text IS NULL OR s.tenant_id = $3)
                 """,
                 artifact_id,
                 session_id,
+                tenant_id,
             )
         if row is None:
             return None
@@ -460,23 +474,31 @@ class PostgresStorage(StorageBackend):
         return [self._row_to_message(r) for r in rows]
 
     async def list_messages_page(
-        self, session_id: str, limit: int, before_seq: int | None = None
+        self,
+        session_id: str,
+        limit: int,
+        before_seq: int | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[list[Message], bool]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT message_id, role, content, name, tool_call_id, tool_calls_json,
-                       pinned, metadata, created_at, seq_no
-                FROM harness_messages
-                WHERE session_id = $1
-                  AND ($2::bigint IS NULL OR seq_no < $2)
-                ORDER BY seq_no DESC
+                SELECT m.message_id, m.role, m.content, m.name, m.tool_call_id,
+                       m.tool_calls_json, m.pinned, m.metadata, m.created_at, m.seq_no
+                FROM harness_messages m
+                JOIN harness_sessions s ON s.session_id = m.session_id
+                WHERE m.session_id = $1
+                  AND ($2::bigint IS NULL OR m.seq_no < $2)
+                  AND ($4::text IS NULL OR s.tenant_id = $4)
+                ORDER BY m.seq_no DESC
                 LIMIT $3
                 """,
                 session_id,
                 before_seq,
                 limit + 1,
+                tenant_id,
             )
         has_more = len(rows) > limit
         page_rows = rows[:limit]
@@ -519,7 +541,9 @@ class PostgresStorage(StorageBackend):
             )
         return updated is not None
 
-    async def delete_session(self, session_id: str) -> bool:
+    async def delete_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> bool:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
@@ -527,14 +551,25 @@ class PostgresStorage(StorageBackend):
                     """
                     DELETE FROM harness_idempotency_keys
                     WHERE run_id IN (
-                        SELECT run_id FROM harness_runs WHERE session_id = $1
+                        SELECT r.run_id
+                        FROM harness_runs r
+                        JOIN harness_sessions s ON s.session_id = r.session_id
+                        WHERE r.session_id = $1
+                          AND ($2::text IS NULL OR s.tenant_id = $2)
                     )
                     """,
                     session_id,
+                    tenant_id,
                 )
                 deleted = await conn.fetchval(
-                    "DELETE FROM harness_sessions WHERE session_id = $1 RETURNING session_id",
+                    """
+                    DELETE FROM harness_sessions
+                    WHERE session_id = $1
+                      AND ($2::text IS NULL OR tenant_id = $2)
+                    RETURNING session_id
+                    """,
                     session_id,
+                    tenant_id,
                 )
         return deleted is not None
 
@@ -776,19 +811,25 @@ class PostgresStorage(StorageBackend):
         run.updated_at = now
         return run
 
-    async def get_run(self, run_id: str) -> RunState | None:
+    async def get_run(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> RunState | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT run_id, session_id, status, model, current_step, version,
-                       input_text, final_output, error_code, error_message,
-                       usage_json, metadata, started_at, updated_at, completed_at,
-                       cancel_requested, cancelled_at, lease_owner, lease_expires_at, attempts
-                FROM harness_runs
-                WHERE run_id = $1
+                SELECT r.run_id, r.session_id, r.status, r.model, r.current_step,
+                       r.version, r.input_text, r.final_output, r.error_code,
+                       r.error_message, r.usage_json, r.metadata, r.started_at,
+                       r.updated_at, r.completed_at, r.cancel_requested,
+                       r.cancelled_at, r.lease_owner, r.lease_expires_at, r.attempts
+                FROM harness_runs r
+                JOIN harness_sessions s ON s.session_id = r.session_id
+                WHERE r.run_id = $1
+                  AND ($2::text IS NULL OR s.tenant_id = $2)
                 """,
                 run_id,
+                tenant_id,
             )
         return self._row_to_run(row) if row else None
 
@@ -1083,17 +1124,23 @@ class PostgresStorage(StorageBackend):
                 checkpoint.created_at,
             )
 
-    async def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+    async def list_checkpoints(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[Checkpoint]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT checkpoint_id, run_id, session_id, step, status, state_json, created_at
-                FROM harness_checkpoints
-                WHERE run_id = $1
-                ORDER BY step ASC
+                SELECT c.checkpoint_id, c.run_id, c.session_id, c.step, c.status,
+                       c.state_json, c.created_at
+                FROM harness_checkpoints c
+                JOIN harness_sessions s ON s.session_id = c.session_id
+                WHERE c.run_id = $1
+                  AND ($2::text IS NULL OR s.tenant_id = $2)
+                ORDER BY c.step ASC
                 """,
                 run_id,
+                tenant_id,
             )
         return [self._row_to_checkpoint(r) for r in rows]
 
@@ -1145,46 +1192,51 @@ class PostgresStorage(StorageBackend):
             )
         return approval
 
-    async def get_approval(self, approval_id: str) -> ApprovalRequest | None:
+    async def get_approval(
+        self, approval_id: str, *, tenant_id: str | None = None
+    ) -> ApprovalRequest | None:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
-                       arguments_json, risk_level, reason, status, reviewer, review_comment,
-                       created_at, decided_at, requester_id, expires_at, escalated_at
-                FROM harness_approvals
-                WHERE approval_id = $1
+                SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
+                       a.tool_name, a.arguments_json, a.risk_level, a.reason, a.status,
+                       a.reviewer, a.review_comment, a.created_at, a.decided_at,
+                       a.requester_id, a.expires_at, a.escalated_at
+                FROM harness_approvals a
+                JOIN harness_sessions s ON s.session_id = a.session_id
+                WHERE a.approval_id = $1
+                  AND ($2::text IS NULL OR s.tenant_id = $2)
                 """,
                 approval_id,
+                tenant_id,
             )
         return self._row_to_approval(row) if row else None
 
-    async def list_approvals(self, *, run_id: str | None = None) -> list[ApprovalRequest]:
+    async def list_approvals(
+        self, *, run_id: str | None = None, tenant_id: str | None = None
+    ) -> list[ApprovalRequest]:
         pool = self._require_pool()
+        params: list[Any] = [tenant_id]
+        conditions = ["($1::text IS NULL OR s.tenant_id = $1)"]
+        if run_id is not None:
+            params.append(run_id)
+            conditions.insert(0, f"a.run_id = ${len(params)}")
+        where_clause = " AND ".join(conditions)
         async with pool.acquire() as conn:
-            if run_id is not None:
-                rows = await conn.fetch(
-                    """
-                    SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
-                           arguments_json, risk_level, reason, status, reviewer, review_comment,
-                           created_at, decided_at, requester_id, expires_at, escalated_at
-                    FROM harness_approvals
-                    WHERE run_id = $1
-                    ORDER BY created_at ASC
-                    """,
-                    run_id,
-                )
-            else:
-                rows = await conn.fetch(
-                    """
-                    SELECT approval_id, run_id, session_id, step, tool_call_id, tool_name,
-                           arguments_json, risk_level, reason, status, reviewer, review_comment,
-                           created_at, decided_at, requester_id, expires_at, escalated_at
-                    FROM harness_approvals
-                    ORDER BY created_at ASC
-                    """
-                )
+            rows = await conn.fetch(
+                f"""
+                SELECT a.approval_id, a.run_id, a.session_id, a.step, a.tool_call_id,
+                       a.tool_name, a.arguments_json, a.risk_level, a.reason, a.status,
+                       a.reviewer, a.review_comment, a.created_at, a.decided_at,
+                       a.requester_id, a.expires_at, a.escalated_at
+                FROM harness_approvals a
+                JOIN harness_sessions s ON s.session_id = a.session_id
+                WHERE {where_clause}
+                ORDER BY a.created_at ASC
+                """,
+                *params,
+            )
         return [self._row_to_approval(r) for r in rows]
 
     async def expire_pending_approvals(
@@ -1297,18 +1349,25 @@ class PostgresStorage(StorageBackend):
                 span.duration_ms,
             )
 
-    async def list_trace_spans(self, run_id: str) -> list[TraceSpan]:
+    async def list_trace_spans(
+        self, run_id: str, *, tenant_id: str | None = None
+    ) -> list[TraceSpan]:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT span_id, trace_id, parent_span_id, run_id, name, kind,
-                       status, attributes_json, started_at, ended_at, duration_ms
-                FROM harness_trace_spans
-                WHERE run_id = $1
-                ORDER BY started_at ASC
+                SELECT t.span_id, t.trace_id, t.parent_span_id, t.run_id, t.name,
+                       t.kind, t.status, t.attributes_json, t.started_at,
+                       t.ended_at, t.duration_ms
+                FROM harness_trace_spans t
+                JOIN harness_runs r ON r.run_id = t.run_id
+                JOIN harness_sessions s ON s.session_id = r.session_id
+                WHERE t.run_id = $1
+                  AND ($2::text IS NULL OR s.tenant_id = $2)
+                ORDER BY t.started_at ASC
                 """,
                 run_id,
+                tenant_id,
             )
         return [self._row_to_span(r) for r in rows]
 

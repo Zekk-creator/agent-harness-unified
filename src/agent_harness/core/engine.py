@@ -22,6 +22,7 @@ from agent_harness.core.errors import (
     NotFoundError,
     RunCancelledError,
 )
+from agent_harness.core.kms import AwsKMSEnvelopeProvider
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.notifications import WebhookNotifier
 from agent_harness.core.middleware import (
@@ -89,20 +90,30 @@ class AgentRuntime:
         if vault_cipher is not None:
             self.vault_cipher = vault_cipher
         else:
-            kms_provider = (
-                HttpKMSKeyProvider(
+            kms_provider = None
+            envelope_provider = None
+            if self.settings.kms_provider == "aws":
+                if not self.settings.kms_aws_key_id:
+                    raise ValueError(
+                        "HARNESS_KMS_AWS_KEY_ID is required when "
+                        "HARNESS_KMS_PROVIDER=aws"
+                    )
+                envelope_provider = AwsKMSEnvelopeProvider(
+                    self.settings.kms_aws_key_id,
+                    region_name=self.settings.kms_aws_region or None,
+                )
+            elif self.settings.kms_url:
+                kms_provider = HttpKMSKeyProvider(
                     self.settings.kms_url,
                     self.settings.kms_token,
                     self.settings.kms_timeout_seconds,
                 )
-                if self.settings.kms_url
-                else None
-            )
             self.vault_cipher = VaultCipher(
                 secret_key=self.settings.secret_key,
                 key_id=self.settings.vault_key_id,
                 previous_keys=self.settings.previous_secret_keys,
                 kms_provider=kms_provider,
+                envelope_provider=envelope_provider,
             )
         self.context_manager = context_manager or ContextManager(
             max_context_tokens=self.settings.context_max_tokens,

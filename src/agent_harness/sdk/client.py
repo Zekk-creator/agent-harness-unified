@@ -101,6 +101,8 @@ class HarnessClient:
         allowed_tools: list[str] | None = None,
         user_roles: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        agent_id: str | None = None,
+        agent_version: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"title": title}
         if system_prompt is not None:
@@ -111,6 +113,10 @@ class HarnessClient:
             payload["user_roles"] = user_roles
         if metadata is not None:
             payload["metadata"] = metadata
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        if agent_version is not None:
+            payload["agent_version"] = agent_version
         return self._request("POST", "/v1/sessions", json=payload)
 
     def get_session(self, session_id: str) -> dict[str, Any]:
@@ -164,12 +170,15 @@ class HarnessClient:
         user_input: str,
         *,
         model: str | None = None,
+        temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         payload = {"session_id": session_id, "input": user_input}
         if model:
             payload["model"] = model
+        if temperature is not None:
+            payload["temperature"] = temperature
         if metadata:
             payload["metadata"] = metadata
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None

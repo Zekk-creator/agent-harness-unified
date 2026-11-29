@@ -4,6 +4,9 @@ from agent_harness.config import HarnessSettings, load_settings
 from agent_harness.core.context import ContextManager
 from agent_harness.core.engine import AgentRuntime
 from agent_harness.core.errors import (
+    AgentSpecError,
+    AgentSpecNotFoundError,
+    AgentSpecRoleDeniedError,
     ApprovalRequiredError,
     BudgetExceededError,
     ConcurrencyConflictError,
@@ -20,6 +23,13 @@ from agent_harness.core.middleware import (
     PolicyGuardrailMiddleware,
 )
 from agent_harness.core.pii import PIISanitizer, PIIVault
+from agent_harness.core.spec import (
+    AgentLimits,
+    AgentSpec,
+    AgentSpecRegistry,
+    ResolvedAgent,
+    resolve_agent_spec,
+)
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalRequest,
@@ -47,7 +57,13 @@ from agent_harness.tools.base import ToolContext, ToolSpec, tool
 from agent_harness.tools.registry import ToolRegistry
 
 __all__ = [
+    "AgentLimits",
     "AgentRuntime",
+    "AgentSpec",
+    "AgentSpecError",
+    "AgentSpecNotFoundError",
+    "AgentSpecRegistry",
+    "AgentSpecRoleDeniedError",
     "ApprovalDecision",
     "ApprovalRequest",
     "ApprovalRequiredError",
@@ -73,6 +89,7 @@ __all__ = [
     "PolicyGuardrailMiddleware",
     "PostgresStorage",
     "ProviderError",
+    "ResolvedAgent",
     "RiskLevel",
     "Role",
     "RunState",
@@ -89,5 +106,6 @@ __all__ = [
     "TraceSpan",
     "Usage",
     "load_settings",
+    "resolve_agent_spec",
     "tool",
 ]

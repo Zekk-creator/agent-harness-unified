@@ -56,6 +56,7 @@ class TestMigrationReplay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.assertIn("014_rls_tenant_isolation.sql", second)
         self.assertIn("015_run_lease_token.sql", second)
+        self.assertIn("016_agent_spec_sessions.sql", second)
 
         async with self.pool.acquire() as conn:
             columns = {

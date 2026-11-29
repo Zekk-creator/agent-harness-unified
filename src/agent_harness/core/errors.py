@@ -123,3 +123,21 @@ class NotFoundError(HarnessError):
     """Raised when a session, run, checkpoint, or approval record does not exist."""
 
     code = "NOT_FOUND"
+
+
+class AgentSpecError(HarnessError):
+    """Raised when an AgentSpec is malformed or cannot be resolved."""
+
+    code = "AGENT_SPEC_INVALID"
+
+
+class AgentSpecNotFoundError(HarnessError):
+    """Raised when a requested AgentSpec id/version is not registered."""
+
+    code = "AGENT_SPEC_NOT_FOUND"
+
+
+class AgentSpecRoleDeniedError(HarnessError):
+    """Raised when the caller does not hold a role required by the AgentSpec."""
+
+    code = "AGENT_SPEC_ROLE_DENIED"

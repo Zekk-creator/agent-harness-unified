@@ -15,13 +15,15 @@ class CreateSessionRequest(BaseModel):
     allowed_tools: Optional[List[str]] = None
     user_roles: List[str] = Field(default_factory=lambda: ["user"])
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    agent_id: Optional[str] = None
+    agent_version: Optional[str] = None
 
 
 class CreateRunRequest(BaseModel):
     session_id: str
     input: str
     model: Optional[str] = None
-    temperature: float = 0.2
+    temperature: Optional[float] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -36,4 +38,4 @@ class ResumeRunRequest(BaseModel):
     approved: Optional[bool] = None
     reviewer: str = "operator"
     comment: str = ""
-    temperature: float = 0.2
+    temperature: Optional[float] = None

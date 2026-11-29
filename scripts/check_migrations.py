@@ -49,6 +49,16 @@ async def check(dsn: str, migrations_dir: Path) -> None:
         }
         if "lease_token" not in columns:
             raise RuntimeError("015_run_lease_token.sql did not add lease_token")
+        session_columns = {
+            row["column_name"]
+            for row in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = $1 AND table_name = 'harness_sessions'",
+                schema,
+            )
+        }
+        if "agent_spec" not in session_columns:
+            raise RuntimeError("016_agent_spec_sessions.sql did not add agent_spec")
         policies = await conn.fetchval(
             "SELECT COUNT(*) FROM pg_policies WHERE schemaname = $1", schema
         )
@@ -57,7 +67,7 @@ async def check(dsn: str, migrations_dir: Path) -> None:
 
         print(
             f"migrations replay OK: {len(files)} files x2, "
-            f"lease_token present, {policies} RLS policies"
+            f"lease_token/agent_spec present, {policies} RLS policies"
         )
     finally:
         try:

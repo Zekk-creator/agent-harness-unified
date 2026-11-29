@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator
 from agent_harness.config import RuntimeSettings
 from agent_harness.core.context import ContextManager, ContextSnapshot
 from agent_harness.core.errors import (
+    AgentSpecError,
     ApprovalExpiredError,
     BudgetExceededError,
     HarnessError,
@@ -37,6 +38,7 @@ from agent_harness.core.pii import (
     PIISanitizer,
     VaultCipher,
 )
+from agent_harness.core.spec import resolved_agent_from_session
 from agent_harness.core.tracing import Tracer
 from agent_harness.core.types import (
     ApprovalDecision,
@@ -144,7 +146,7 @@ class AgentRuntime:
         session_id: str,
         user_input: str,
         model: str | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> RunState:
         """Execute a full agent run synchronously (awaiting completion or HITL pause)."""
@@ -162,7 +164,7 @@ class AgentRuntime:
         session_id: str,
         user_input: str,
         model: str | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
     ) -> RunState:
@@ -191,6 +193,7 @@ class AgentRuntime:
         session_id: str,
         user_input: str,
         model: str | None = None,
+        temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
     ) -> RunState:
@@ -202,9 +205,11 @@ class AgentRuntime:
             run_id=run_id or new_id("run"),
             session_id=session_id,
             status=RunStatus.PENDING,
-            model=model or self.provider.default_model,
+            model=self._resolve_model(session, model),
+            temperature=self._resolve_temperature(session, temperature),
             input_text=user_input,
             metadata=dict(metadata or {}),
+            budget=self._resolve_budget(session),
         )
         run_state = await self.storage.create_run(run_state)
         vault = self._load_vault(session)
@@ -218,7 +223,7 @@ class AgentRuntime:
         return run_state
 
     async def stream_existing_run(
-        self, *, run_id: str, temperature: float = 0.2
+        self, *, run_id: str, temperature: float | None = None
     ) -> AsyncIterator[StreamEvent]:
         """执行一个已存在（PENDING/RUNNING）的 run，供后台 worker 调用。"""
         run_state = await self.storage.get_run(run_id)
@@ -242,12 +247,21 @@ class AgentRuntime:
             run_state = await self.storage.update_run(run_state)
 
         vault = self._load_vault(session)
+        effective_temperature = (
+            self._resolve_temperature(session, temperature)
+            if temperature is not None
+            else (
+                run_state.temperature
+                if run_state.temperature is not None
+                else self._resolve_temperature(session, None)
+            )
+        )
         async for event in self._execute_loop(
             run_state=run_state,
             session=session,
             vault=vault,
             system_prompt=session.system_prompt,
-            temperature=temperature,
+            temperature=effective_temperature,
             approved_tool_call_ids=set(),
         ):
             yield event
@@ -258,7 +272,7 @@ class AgentRuntime:
         session_id: str,
         user_input: str,
         model: str | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
@@ -271,9 +285,11 @@ class AgentRuntime:
             run_id=run_id or new_id("run"),
             session_id=session_id,
             status=RunStatus.RUNNING,
-            model=model or self.provider.default_model,
+            model=self._resolve_model(session, model),
+            temperature=self._resolve_temperature(session, temperature),
             input_text=user_input,
             metadata=dict(metadata or {}),
+            budget=self._resolve_budget(session),
         )
         run_state = await self.storage.create_run(run_state)
 
@@ -295,7 +311,11 @@ class AgentRuntime:
             session=session,
             vault=vault,
             system_prompt=session.system_prompt,
-            temperature=temperature,
+            temperature=(
+                run_state.temperature
+                if run_state.temperature is not None
+                else self._resolve_temperature(session, None)
+            ),
             approved_tool_call_ids=set(),
         ):
             yield event
@@ -306,7 +326,7 @@ class AgentRuntime:
         run_id: str,
         approval_id: str | None = None,
         decision: ApprovalDecision | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> RunState:
         """Resume a paused run (e.g., after HITL approval decision) and return final RunState."""
         async for _ in self.stream_resume_run(
@@ -327,7 +347,7 @@ class AgentRuntime:
         run_id: str,
         approval_id: str | None = None,
         decision: ApprovalDecision | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Resume a WAITING_APPROVAL run from its persisted checkpoint."""
         run_state = await self.storage.get_run(run_id)
@@ -424,7 +444,15 @@ class AgentRuntime:
             session=session,
             vault=vault,
             system_prompt=session.system_prompt,
-            temperature=temperature,
+            temperature=(
+                self._resolve_temperature(session, temperature)
+                if temperature is not None
+                else (
+                    run_state.temperature
+                    if run_state.temperature is not None
+                    else self._resolve_temperature(session, None)
+                )
+            ),
             approved_tool_call_ids=approved_ids,
         ):
             yield event
@@ -1123,24 +1151,78 @@ class AgentRuntime:
                 break
         return count
 
+    @staticmethod
+    def _agent_resolved(session: Session) -> dict[str, Any]:
+        return dict(resolved_agent_from_session(session))
+
+    def _resolve_model(self, session: Session, requested: str | None) -> str:
+        if requested:
+            if session.agent_id:
+                raise AgentSpecError(
+                    "model override is not allowed for AgentSpec-bound sessions",
+                    code="AGENT_SPEC_OVERRIDE_DENIED",
+                    details={"agent_id": session.agent_id},
+                )
+            return requested
+        model = self._agent_resolved(session).get("model")
+        if isinstance(model, str) and model:
+            return model
+        return self.provider.default_model
+
+    def _resolve_temperature(self, session: Session, requested: float | None) -> float:
+        if requested is not None:
+            if session.agent_id:
+                raise AgentSpecError(
+                    "temperature override is not allowed for AgentSpec-bound sessions",
+                    code="AGENT_SPEC_OVERRIDE_DENIED",
+                    details={"agent_id": session.agent_id},
+                )
+            return float(requested)
+        value = self._agent_resolved(session).get("temperature")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return 0.2
+
+    def _resolve_budget(self, session: Session) -> dict[str, float] | None:
+        limits = self._agent_resolved(session).get("limits")
+        if not isinstance(limits, dict):
+            return None
+        budget: dict[str, float] = {}
+        for key in ("max_steps", "max_total_tokens", "run_timeout_seconds"):
+            value = limits.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                budget[key] = float(value)
+        return budget or None
+
     def _check_budgets(self, run_state: RunState, loop_start: float) -> None:
-        if run_state.current_step >= self.settings.max_steps:
+        budget = run_state.budget or {}
+        max_steps = self.settings.max_steps
+        if "max_steps" in budget:
+            max_steps = min(max_steps, int(budget["max_steps"]))
+        max_tokens = self.settings.max_total_tokens
+        if "max_total_tokens" in budget:
+            max_tokens = min(max_tokens, int(budget["max_total_tokens"]))
+        timeout_seconds = self.settings.run_timeout_seconds
+        if "run_timeout_seconds" in budget:
+            timeout_seconds = min(timeout_seconds, float(budget["run_timeout_seconds"]))
+
+        if run_state.current_step >= max_steps:
             raise BudgetExceededError(
-                f"Exceeded max_steps budget ({self.settings.max_steps})",
-                details={"max_steps": self.settings.max_steps},
+                f"Exceeded max_steps budget ({max_steps})",
+                details={"max_steps": max_steps},
             )
-        if run_state.usage.total_tokens > self.settings.max_total_tokens:
+        if run_state.usage.total_tokens > max_tokens:
             raise BudgetExceededError(
-                f"Exceeded max_total_tokens budget ({self.settings.max_total_tokens})",
+                f"Exceeded max_total_tokens budget ({max_tokens})",
                 details={
-                    "max_total_tokens": self.settings.max_total_tokens,
+                    "max_total_tokens": max_tokens,
                     "used_tokens": run_state.usage.total_tokens,
                 },
             )
         elapsed = time.monotonic() - loop_start
-        if elapsed > self.settings.run_timeout_seconds:
+        if elapsed > timeout_seconds:
             raise BudgetExceededError(
-                f"Exceeded run_timeout_seconds budget ({self.settings.run_timeout_seconds}s)",
+                f"Exceeded run_timeout_seconds budget ({timeout_seconds}s)",
                 details={"elapsed_seconds": round(elapsed, 2)},
             )
 

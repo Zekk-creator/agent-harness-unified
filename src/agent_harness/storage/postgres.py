@@ -51,6 +51,14 @@ def _decode_jsonb(value: Any, default: Any) -> Any:
     return default
 
 
+def _row_value(row: Any, key: str, default: Any = None) -> Any:
+    """Read an optional column so old fake rows / pre-016 schemas keep working."""
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
 class PostgresStorage(StorageBackend):
     """Async PostgreSQL persistence layer with pooling, JSONB state, and optimistic locking."""
 
@@ -169,9 +177,13 @@ class PostgresStorage(StorageBackend):
                 """
                 INSERT INTO harness_sessions (
                     session_id, tenant_id, user_id, title, system_prompt,
-                    allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
+                    allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at,
+                    agent_id, agent_version, agent_spec, agent_spec_hash
                 )
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11)
+                VALUES (
+                    $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb,
+                    $10, $11, $12, $13, $14::jsonb, $15
+                )
                 """,
                 session.session_id,
                 session.tenant_id,
@@ -184,6 +196,10 @@ class PostgresStorage(StorageBackend):
                 json.dumps(session.metadata, ensure_ascii=False),
                 session.created_at,
                 session.updated_at,
+                session.agent_id,
+                session.agent_version,
+                json.dumps(session.agent_spec, ensure_ascii=False),
+                session.agent_spec_hash,
             )
         return session
 
@@ -201,7 +217,8 @@ class PostgresStorage(StorageBackend):
             row = await conn.fetchrow(
                 """
                 SELECT session_id, tenant_id, user_id, title, system_prompt,
-                       allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
+                       allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at,
+                       agent_id, agent_version, agent_spec, agent_spec_hash
                 FROM harness_sessions
                 WHERE session_id = $1
                   AND ($2::text IS NULL OR tenant_id = $2)
@@ -226,7 +243,8 @@ class PostgresStorage(StorageBackend):
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         sql = f"""
             SELECT session_id, tenant_id, user_id, title, system_prompt,
-                   allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at
+                   allowed_tools, user_roles, pii_vault, metadata, created_at, updated_at,
+                   agent_id, agent_version, agent_spec, agent_spec_hash
             FROM harness_sessions
             {where_clause}
             ORDER BY updated_at DESC
@@ -752,6 +770,10 @@ class PostgresStorage(StorageBackend):
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
             "_pending_approval_id": run.pending_approval_id,
         }
+        if run.budget:
+            run_meta["_budget"] = dict(run.budget)
+        if run.temperature is not None:
+            run_meta["_temperature"] = run.temperature
         async with self._acquire() as conn:
             await conn.execute(
                 """
@@ -793,6 +815,10 @@ class PostgresStorage(StorageBackend):
             "_pending_tool_calls": [tc.to_dict() for tc in run.pending_tool_calls],
             "_pending_approval_id": run.pending_approval_id,
         }
+        if run.budget:
+            run_meta["_budget"] = dict(run.budget)
+        if run.temperature is not None:
+            run_meta["_temperature"] = run.temperature
         async with self._acquire() as conn:
             # Lease ownership is mutated only by claim/heartbeat/release. Writes
             # carry the caller's fencing token and are rejected after a reclaim.
@@ -1410,6 +1436,10 @@ class PostgresStorage(StorageBackend):
             allowed_tools=allowed_tools,
             user_roles=tuple(user_roles),
             metadata=_decode_jsonb(row["metadata"], {}),
+            agent_id=_row_value(row, "agent_id"),
+            agent_version=_row_value(row, "agent_version"),
+            agent_spec=_decode_jsonb(_row_value(row, "agent_spec", {}), {}),
+            agent_spec_hash=_row_value(row, "agent_spec_hash"),
             pii_vault=_decode_jsonb(row["pii_vault"], {}),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -1437,11 +1467,14 @@ class PostgresStorage(StorageBackend):
         meta = dict(_decode_jsonb(row["metadata"], {}))
         pending_tcs = [ToolCall.from_dict(tc) for tc in meta.pop("_pending_tool_calls", [])]
         pending_appr = meta.pop("_pending_approval_id", None)
+        budget = meta.pop("_budget", None)
+        temperature = meta.pop("_temperature", None)
         return RunState(
             run_id=row["run_id"],
             session_id=row["session_id"],
             status=RunStatus(row["status"]),
             model=row["model"],
+            temperature=float(temperature) if temperature is not None else None,
             current_step=int(row["current_step"]),
             version=int(row["version"]),
             input_text=row["input_text"],
@@ -1461,6 +1494,7 @@ class PostgresStorage(StorageBackend):
             lease_expires_at=row["lease_expires_at"],
             lease_token=row["lease_token"],
             attempts=int(row["attempts"]),
+            budget=dict(budget) if isinstance(budget, dict) else None,
         )
 
     @staticmethod

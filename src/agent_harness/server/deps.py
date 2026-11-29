@@ -11,6 +11,7 @@ from agent_harness.core.worker import RunWorker
 from agent_harness.core.maintenance import MaintenanceService
 from agent_harness.core.notifications import WebhookNotifier
 from agent_harness.core.otel import get_otel_tracer, setup_otel
+from agent_harness.core.spec import AgentSpecRegistry, load_agent_specs
 from agent_harness.core.middleware import (
     AuditLogMiddleware,
     Middleware,
@@ -34,6 +35,7 @@ class HarnessContainer:
     storage: StorageBackend
     provider: ModelProvider
     tool_registry: ToolRegistry
+    agent_registry: AgentSpecRegistry
     runtime: AgentRuntime
     worker: RunWorker | None = None
     maintenance: MaintenanceService | None = None
@@ -88,6 +90,7 @@ def build_container(
     storage: StorageBackend | None = None,
     provider: ModelProvider | None = None,
     tool_registry: ToolRegistry | None = None,
+    agent_registry: AgentSpecRegistry | None = None,
     extra_middlewares: list[Middleware] | None = None,
 ) -> HarnessContainer:
     """Construct a fully wired HarnessContainer from settings and optional overrides."""
@@ -124,6 +127,10 @@ def build_container(
         if cfg.plugins_enabled:
             tool_registry.register_many(load_plugin_tools())
 
+    if agent_registry is None:
+        agent_registry = AgentSpecRegistry()
+        agent_registry.register_many(load_agent_specs())
+
     middlewares: list[Middleware] = [PolicyGuardrailMiddleware(), AuditLogMiddleware()]
     if cfg.runtime.enable_pii_redaction:
         middlewares.insert(0, PIIRedactionMiddleware())
@@ -155,6 +162,7 @@ def build_container(
         storage=storage,
         provider=provider,
         tool_registry=tool_registry,
+        agent_registry=agent_registry,
         runtime=runtime,
         otel_provider=otel_provider,
         otel_tracer=otel_tracer,

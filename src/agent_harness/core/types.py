@@ -211,6 +211,11 @@ class Session:
     allowed_tools: list[str] | None = None
     user_roles: tuple[str, ...] = ("user",)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # AgentSpec 绑定：保存 spec 快照，保证会话不随 registry 变化而漂移。
+    agent_id: str | None = None
+    agent_version: str | None = None
+    agent_spec: dict[str, Any] = field(default_factory=dict)
+    agent_spec_hash: str | None = None
     # 会话级 PII 映射表；不放进 to_dict，避免通过 API 泄露。
     pii_vault: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
@@ -226,6 +231,9 @@ class Session:
             "allowed_tools": self.allowed_tools,
             "user_roles": list(self.user_roles),
             "metadata": self.metadata,
+            "agent_id": self.agent_id,
+            "agent_version": self.agent_version,
+            "agent_spec_hash": self.agent_spec_hash,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
@@ -403,6 +411,7 @@ class RunState:
     session_id: str = ""
     status: RunStatus = RunStatus.PENDING
     model: str = ""
+    temperature: float | None = None
     current_step: int = 0
     version: int = 1
     input_text: str = ""
@@ -418,6 +427,8 @@ class RunState:
     lease_expires_at: datetime | None = None
     lease_token: str | None = None
     attempts: int = 0
+    # 来自 AgentSpec 的预算覆盖；None 表示继承平台设置，运行时会取更小值。
+    budget: dict[str, float] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
@@ -429,6 +440,7 @@ class RunState:
             "session_id": self.session_id,
             "status": self.status.value,
             "model": self.model,
+            "temperature": self.temperature,
             "current_step": self.current_step,
             "version": self.version,
             "input_text": self.input_text,

@@ -485,6 +485,46 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
                 pass
             await admin.close()
 
+    async def test_agent_spec_session_snapshot_roundtrip(self) -> None:
+        snapshot = {
+            "spec": {"agent_id": "ops-copilot", "version": "2"},
+            "resolved": {
+                "allowed_tools": ["calculator"],
+                "model": "spec-model",
+                "limits": {"max_steps": 3},
+            },
+        }
+        session = await self.storage.create_session(
+            Session(
+                title="agent-spec",
+                agent_id="ops-copilot",
+                agent_version="2",
+                agent_spec=snapshot,
+                agent_spec_hash="a" * 64,
+            )
+        )
+        loaded = await self.storage.get_session(session.session_id)
+        self.assertEqual(loaded.agent_id, "ops-copilot")
+        self.assertEqual(loaded.agent_version, "2")
+        self.assertEqual(loaded.agent_spec, snapshot)
+        self.assertEqual(loaded.agent_spec_hash, "a" * 64)
+
+        listed = await self.storage.list_sessions(tenant_id="default")
+        self.assertEqual(listed[0].agent_spec["resolved"]["model"], "spec-model")
+
+        run = await self.storage.create_run(
+            RunState(
+                session_id=session.session_id,
+                status=RunStatus.PENDING,
+                model="spec-model",
+                temperature=0.7,
+                budget={"max_steps": 3},
+            )
+        )
+        loaded_run = await self.storage.get_run(run.run_id)
+        self.assertAlmostEqual(loaded_run.temperature, 0.7)
+        self.assertEqual(loaded_run.budget, {"max_steps": 3})
+
     async def test_storage_reads_are_tenant_scoped(self) -> None:
         session_a = await self.storage.create_session(
             Session(tenant_id="tenant-a", title="scoped-a")

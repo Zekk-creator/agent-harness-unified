@@ -16,6 +16,9 @@ from agent_harness.core.auth import JWTVerificationError, JWTVerifier
 from agent_harness.core.metrics import METRICS
 from agent_harness.core.tenant_context import tenant_context
 from agent_harness.core.errors import (
+    AgentSpecError,
+    AgentSpecNotFoundError,
+    AgentSpecRoleDeniedError,
     ApprovalExpiredError,
     ApprovalSelfReviewError,
     ConcurrencyConflictError,
@@ -25,6 +28,7 @@ from agent_harness.core.errors import (
     TenantQuotaExceededError,
     TenantRateLimitError,
 )
+from agent_harness.core.spec import resolve_agent_spec
 from agent_harness.core.types import (
     ApprovalDecision,
     ApprovalStatus,
@@ -127,6 +131,15 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             raise NotFoundError(f"Run '{run_id}' not found")
         await get_session_for_request(run_state.session_id, request)
         return run_state
+
+    def ensure_no_spec_override(session, req: CreateRunRequest) -> None:
+        """Reject per-run model/temperature overrides before claiming idempotency."""
+        if session.agent_id and (req.model or req.temperature is not None):
+            raise AgentSpecError(
+                "model/temperature overrides are not allowed for AgentSpec-bound sessions",
+                code="AGENT_SPEC_OVERRIDE_DENIED",
+                details={"agent_id": session.agent_id},
+            )
 
     async def rate_limit_response(tenant_id: str) -> JSONResponse | None:
         quota = await app_container.storage.get_tenant_quota(tenant_id)
@@ -535,8 +548,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
 
     @app.exception_handler(HarnessError)
     async def _harness_error_handler(_: Request, exc: HarnessError) -> JSONResponse:
+        status_code = 400
+        if isinstance(exc, AgentSpecNotFoundError):
+            status_code = 404
+        elif isinstance(exc, AgentSpecRoleDeniedError):
+            status_code = 403
         return JSONResponse(
-            status_code=400,
+            status_code=status_code,
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
         )
 
@@ -602,14 +620,43 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 if roles_header
                 else tuple(req.user_roles)
             )
+        agent_id = req.agent_id
+        agent_version = req.agent_version
+        agent_spec: dict[str, Any] = {}
+        agent_spec_hash: str | None = None
+        system_prompt = req.system_prompt
+        allowed_tools = req.allowed_tools
+        title = req.title
+        if agent_version and not agent_id:
+            raise AgentSpecError("agent_version requires agent_id")
+        if agent_id:
+            spec = app_container.agent_registry.get(agent_id, agent_version)
+            resolved = resolve_agent_spec(
+                spec,
+                tool_registry=app_container.tool_registry,
+                session_roles=user_roles,
+            )
+            # Binding an AgentSpec: prompt/tools/model come from the pinned spec.
+            agent_id = spec.agent_id
+            agent_version = spec.version
+            system_prompt = resolved.system_prompt
+            allowed_tools = list(resolved.allowed_tools)
+            agent_spec = resolved.snapshot()
+            agent_spec_hash = resolved.snapshot_hash
+            title = title or spec.description or spec.agent_id
+
         session = Session(
             tenant_id=request_tenant(request) or req.tenant_id,
             user_id=user_id,
-            title=req.title,
-            system_prompt=req.system_prompt,
-            allowed_tools=req.allowed_tools,
+            title=title,
+            system_prompt=system_prompt,
+            allowed_tools=allowed_tools,
             user_roles=user_roles,
             metadata=req.metadata,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            agent_spec=agent_spec,
+            agent_spec_hash=agent_spec_hash,
         )
         with tenant_context(session.tenant_id):
             created = await app_container.storage.create_session(session)
@@ -678,6 +725,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.post("/v1/runs/async", status_code=202)
     async def enqueue_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)
+        ensure_no_spec_override(session, req)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
@@ -686,6 +734,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             session_id=req.session_id,
             user_input=req.input,
             model=req.model,
+            temperature=req.temperature,
             metadata=req.metadata,
             run_id=reserved_run_id,
         )
@@ -694,6 +743,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.post("/v1/runs")
     async def create_run(req: CreateRunRequest, request: Request) -> dict[str, Any]:
         session = await get_session_for_request(req.session_id, request)
+        ensure_no_spec_override(session, req)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:
@@ -721,6 +771,7 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.post("/v1/runs/stream")
     async def stream_run(req: CreateRunRequest, request: Request) -> StreamingResponse:
         session = await get_session_for_request(req.session_id, request)
+        ensure_no_spec_override(session, req)
         await enforce_run_quota(session.tenant_id)
         reserved_run_id, existing = await claim_idempotency(request, session, req)
         if existing is not None:

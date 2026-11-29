@@ -68,10 +68,13 @@ class TestNativeKMS(unittest.TestCase):
         self.assertEqual(client.calls[1][1]["CiphertextBlob"], b"wrapped-data-key")
 
     def test_aws_cipher_roundtrip(self) -> None:
-        provider = AwsKMSEnvelopeProvider("alias/harness", client=FakeKMSClient())
+        client = FakeKMSClient()
+        provider = AwsKMSEnvelopeProvider("alias/harness", client=client)
         cipher = VaultCipher(envelope_provider=provider)
         stored = cipher.encrypt({"phone": "+8613900000000"})
         self.assertEqual(cipher.decrypt(stored), {"phone": "+8613900000000"})
+        # Vault key ids like "v1" must never be sent as the AWS KMS KeyId.
+        self.assertEqual(client.calls[0][1]["KeyId"], "alias/harness")
 
 
 if __name__ == "__main__":

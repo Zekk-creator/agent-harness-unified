@@ -218,7 +218,7 @@ class AgentRuntime:
         session = await self.storage.get_session(session_id)
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
         safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
             run_id=run_id or new_id("run"),
@@ -265,7 +265,7 @@ class AgentRuntime:
             run_state.status = RunStatus.RUNNING
             run_state = await self.storage.update_run(run_state)
 
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
         effective_temperature = (
             self._resolve_temperature(session, temperature)
             if temperature is not None
@@ -301,7 +301,7 @@ class AgentRuntime:
         if session is None:
             raise NotFoundError(f"Session '{session_id}' not found")
 
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
         safe_user_input = self.pii_sanitizer.sanitize_text(user_input, vault)
         run_state = RunState(
             run_id=run_id or new_id("run"),
@@ -384,7 +384,7 @@ class AgentRuntime:
         session = await self.storage.get_session(run_state.session_id)
         if session is None:
             raise NotFoundError(f"Session '{run_state.session_id}' not found")
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
 
         if run_state.cancel_requested or run_state.status == RunStatus.CANCELLED:
             raise HarnessError(
@@ -1596,9 +1596,10 @@ class AgentRuntime:
             logger.warning("记录租户用量失败", exc_info=True)
 
     async def _persist_vault(self, session_id: str, vault: PIIVault) -> None:
-        await self.storage.save_session_vault(
-            session_id, self.vault_cipher.encrypt(vault.to_dict())
+        encrypted = await asyncio.to_thread(
+            self.vault_cipher.encrypt, vault.to_dict()
         )
+        await self.storage.save_session_vault(session_id, encrypted)
 
     def _notify(self, event: str, payload: dict[str, Any]) -> None:
         if self.notifier is None or not self.notifier.enabled:
@@ -1613,15 +1614,18 @@ class AgentRuntime:
                 *list(self._notification_tasks), return_exceptions=True
             )
 
-    def _load_vault(self, session: Session | None) -> PIIVault:
+    async def _load_vault(self, session: Session | None) -> PIIVault:
         if session is None:
             return PIIVault()
-        return PIIVault.from_dict(self.vault_cipher.decrypt(session.pii_vault))
+        decrypted = await asyncio.to_thread(
+            self.vault_cipher.decrypt, session.pii_vault
+        )
+        return PIIVault.from_dict(decrypted)
 
     async def render_run_state(self, run_state: RunState) -> RunState:
         """返回出口视图：input/final_output 按会话 vault 还原，存储层仍保留占位符。"""
         session = await self.storage.get_session(run_state.session_id)
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
         rendered = copy.deepcopy(run_state)
         if rendered.final_output:
             rendered.final_output = self.pii_sanitizer.restore_text(
@@ -1641,5 +1645,5 @@ class AgentRuntime:
         if approval is None:
             raise NotFoundError(f"Approval '{approval_id}' not found")
         session = await self.storage.get_session(approval.session_id)
-        vault = self._load_vault(session)
+        vault = await self._load_vault(session)
         return self.pii_sanitizer.restore_payload(approval.arguments, vault)

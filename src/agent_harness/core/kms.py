@@ -55,8 +55,10 @@ class AwsKMSEnvelopeProvider:
             self._client = boto3.client("kms", region_name=region_name)
 
     def generate_data_key(self, key_id: str) -> tuple[bytes, bytes]:
+        # For a native KMS the resolved key is the configured AWS key, not the
+        # harness vault key id (e.g. "v1"). Passing the latter to AWS fails.
         response = self._client.generate_data_key(
-            KeyId=key_id or self.key_id, KeySpec="AES_256"
+            KeyId=self.key_id, KeySpec="AES_256"
         )
         return bytes(response["Plaintext"]), bytes(response["CiphertextBlob"])
 

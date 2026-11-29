@@ -24,6 +24,7 @@ from agent_harness.storage.base import StorageBackend
 from agent_harness.storage.memory import InMemoryStorage
 from agent_harness.storage.postgres import PostgresStorage
 from agent_harness.tools.builtins import create_default_tools
+from agent_harness.tools.plugins import load_plugin_tools
 from agent_harness.tools.registry import ToolRegistry
 
 
@@ -119,6 +120,8 @@ def build_container(
     if tool_registry is None:
         tool_registry = ToolRegistry()
         tool_registry.register_many(create_default_tools())
+        if cfg.plugins_enabled:
+            tool_registry.register_many(load_plugin_tools())
 
     middlewares: list[Middleware] = [PolicyGuardrailMiddleware(), AuditLogMiddleware()]
     if cfg.runtime.enable_pii_redaction:

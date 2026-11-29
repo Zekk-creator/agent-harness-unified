@@ -140,6 +140,7 @@ class HarnessSettings:
     notification_webhook_url: str = ""
     notification_webhook_token: str = ""
     notification_timeout_seconds: float = 5.0
+    plugins_enabled: bool = False
     provider: str = "openai_compat"
     storage_backend: str = "postgres"
     openai: OpenAICompatSettings = field(default_factory=OpenAICompatSettings)
@@ -176,6 +177,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         notification_webhook_url=os.getenv("HARNESS_NOTIFICATION_WEBHOOK_URL", ""),
         notification_webhook_token=os.getenv("HARNESS_NOTIFICATION_WEBHOOK_TOKEN", ""),
         notification_timeout_seconds=_env_float("HARNESS_NOTIFICATION_TIMEOUT_SECONDS", 5.0),
+        plugins_enabled=_env_bool("HARNESS_PLUGINS_ENABLED", False),
         provider=os.getenv("HARNESS_PROVIDER", "openai_compat").strip().lower(),
         storage_backend=os.getenv("HARNESS_STORAGE_BACKEND", "postgres").strip().lower(),
         openai=OpenAICompatSettings(

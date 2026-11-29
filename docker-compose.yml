@@ -32,6 +32,7 @@ services:
       HARNESS_ENV: ${HARNESS_ENV:-production}
       HARNESS_STORAGE_BACKEND: postgres
       HARNESS_POSTGRES_DSN: postgresql://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-agent_harness}
+      HARNESS_PLUGINS_ENABLED: ${HARNESS_PLUGINS_ENABLED:-false}
       HARNESS_PROVIDER: ${HARNESS_PROVIDER:-openai_compat}
       HARNESS_API_KEY: ${HARNESS_API_KEY:-}
       HARNESS_AUTH_REQUIRED: ${HARNESS_AUTH_REQUIRED:-false}

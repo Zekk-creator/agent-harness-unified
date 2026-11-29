@@ -16,6 +16,7 @@
 - **数据生命周期**：消息游标分页、会话级级联删除、`harness purge` 保留期清理。
 - **可靠性**：worker 租约 heartbeat、幂等/限流记录后台清理、审批后台过期、
   审批创建/决策 Webhook 通知（best-effort）。
+- **开发者体验**：Python SDK、entry-point 工具插件示例、负载/混沌测试回归。
 - **指标**：`GET /metrics` 暴露 Prometheus 文本指标（HTTP、run、tool、token、配额拒绝、
   worker 抢占、幂等 replay），无第三方依赖。
 - **用户级身份**：JWT/OIDC 验签，tenant/user/roles 来自 token claims；JWT 用户只能访问
@@ -69,7 +70,7 @@ agent-harness-unified/
 │   ├── tools/                   # ToolSpec/@tool、ToolExecutor、read_artifact
 │   ├── storage/                 # Postgres/内存后端（会话、run、消息、审批、trace、工件）
 │   └── server/                  # FastAPI REST + SSE
-└── tests/                       # 90 项测试（含真实 PostgreSQL 集成）
+└── tests/                       # 98 项测试（含真实 PostgreSQL 集成）
 ```
 
 ## 快速开始
@@ -477,6 +478,50 @@ async def sync_order(order_id: str) -> dict[str, str]:
     ...
 ```
 
+## Python SDK / 插件 / 负载测试
+
+### Python SDK
+
+```python
+from agent_harness.sdk import HarnessClient
+
+with HarnessClient("http://127.0.0.1:8000", api_key="hk_...") as client:
+    session = client.create_session(title="demo", allowed_tools=["calculator"])
+    run = client.create_run(session["session_id"], "Calculate 2+2")
+    print(run["final_output"])
+
+    for event in client.stream_run(session["session_id"], "What time is it?"):
+        print(event["event"], event["data"])
+```
+
+SDK 支持：session/run/SSE/approval、异步 run、幂等键、API Key/JWT 请求头、错误类型。
+示例在 `examples/sdk/quickstart.py`。
+
+### 工具插件
+
+插件通过 Python entry point 注册 `ToolSpec`：
+
+```toml
+[project.entry-points."agent_harness.tools"]
+my_tools = "my_package.tools:get_tools"
+```
+
+```bash
+HARNESS_PLUGINS_ENABLED=true harness serve
+```
+
+插件不会绕过白名单、RBAC、风险等级和 HITL。示例在 `examples/plugins/`。
+
+### 负载/混沌
+
+```bash
+# 对运行中的服务做一次 HTTP 并发冒烟
+python scripts/load_test.py --base-url http://127.0.0.1:8000 \
+  --concurrency 10 --requests 50
+```
+
+自动化回归包含：并发 run、worker 租约独占/过期回收、provider 故障失败状态。
+
 ## 测试
 
 ```bash
@@ -512,6 +557,7 @@ uv run ruff check src tests
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
+- Python SDK 目前是同步客户端；插件通过 entry point 加载，插件本身需要安装在运行环境里。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
 - 审批过期/升级是读取时惰性处理，没有独立后台 sweeper；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。

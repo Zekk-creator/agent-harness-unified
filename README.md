@@ -728,6 +728,24 @@ HARNESS_PLUGINS_ENABLED=true harness serve
 
 插件不会绕过白名单、RBAC、风险等级和 HITL。示例在 `examples/plugins/`。
 
+### Docker 工具沙箱
+
+可信部署包可注册 `ToolSpec(sandbox_image="your-tool@sha256:…", ...)`，并设置
+`HARNESS_DOCKER_TOOL_SANDBOX_ENABLED=true`。沙箱工具通过 stdin/stdout 传递 JSON，复用底座
+的权限、参数校验、审批和超时。例子和可重复验收命令见 [只读订单 Agent](examples/order_pilot/)。
+
+- Docker CLI 及其可信 daemon 需要由部署方提供。生产应预先安装并固定工具镜像摘要。
+  执行时仅使用已安装的镜像，按检查后的本地镜像 ID 启动。带有 `VOLUME` 声明的镜像拒绝执行。
+- 容器默认断网、非 root、只读根文件系统，无宿主挂载。工具有独立 `/tmp`，固定限制 CPU、
+  内存、进程数及输入输出大小。Docker 本身的内建安全机制仍需由部署方保持启用。
+- 容器只收到本次工具参数以及租户、用户、角色、会话、Run 和幂等标识。已授权工具参数可能含
+  还原后的业务值。Vault、模型和数据库凭据、宿主环境均不随请求传入。
+- 启用后仍应只注册部署方批准的镜像。常规 Python 插件的注册代码有 Harness 进程的权限，
+  沙箱只隔离镜像内 handler。Docker daemon 是特权边界，使用专用运行节点或受控 daemon。
+  公网多租户的任意代码执行还需要更强的隔离与独立审计。
+- 整个调用结束或取消后会尝试清理容器。遇到宿主异常退出或 daemon 故障，部署侧应检查
+  标签 `agent-harness.tool-sandbox=true` 的残留容器。
+
 ### 负载/混沌
 
 ```bash

@@ -8,12 +8,17 @@ import json
 import time
 from typing import Any
 
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from agent_harness.core.context import ContextManager
 from agent_harness.core.pii import PIISanitizer
 from agent_harness.core.types import RiskLevel, ToolCall, ToolResult
 from agent_harness.tools.base import ToolContext, ToolSpec
+from agent_harness.tools.sandbox import DockerToolRunner, IMAGE_REFERENCE
 
 
 class ToolRegistry:
@@ -32,10 +37,22 @@ class ToolRegistry:
             )
         if spec.name in self._tools:
             raise ValueError(f"tool '{spec.name}' is already registered")
+        if spec.sandbox_image is None:
+            if not callable(spec.handler):
+                raise ValueError(f"tool '{spec.name}' needs a callable handler")
+        elif spec.handler is not None or not IMAGE_REFERENCE.fullmatch(spec.sandbox_image):
+            raise ValueError(f"tool '{spec.name}' needs a valid Docker image and no in-process handler")
+        elif spec.args_schema is None:
+            try:
+                Draft202012Validator.check_schema(spec.parameters_schema)
+            except SchemaError as exc:
+                raise ValueError(f"tool '{spec.name}' needs a valid JSON Schema") from exc
         self._tools[spec.name] = spec
 
     def register_system(self, spec: ToolSpec) -> None:
         """注册底座内置系统工具：不受会话 allowed_tools 白名单限制。"""
+        if spec.sandbox_image is not None or not callable(spec.handler):
+            raise ValueError("system tools require an in-process handler")
         self._tools[spec.name] = spec
         self._system_tools.add(spec.name)
 
@@ -91,14 +108,23 @@ class ToolExecutor:
         *,
         context_manager: ContextManager | None = None,
         pii_sanitizer: PIISanitizer | None = None,
+        sandbox_enabled: bool = False,
     ) -> None:
         self._registry = registry
         self._context_manager = context_manager or ContextManager()
         self._sanitizer = pii_sanitizer or PIISanitizer()
+        self._sandbox = DockerToolRunner() if sandbox_enabled else None
 
     def _validate_arguments(self, spec: ToolSpec, arguments: dict[str, Any]) -> str | None:
         if not isinstance(arguments, dict):
             return "Tool arguments must be a JSON object."
+        if spec.sandbox_image is not None:
+            try:
+                if not Draft202012Validator(spec.parameters_schema, registry=Registry()).is_valid(arguments):
+                    return "Tool arguments did not match the sandbox tool schema."
+            except (Unresolvable, RecursionError):
+                return "Sandbox tool schema could not be resolved."
+            return None
         required = spec.parameters_schema.get("required", [])
         missing = [key for key in required if key not in arguments]
         if missing:
@@ -236,6 +262,12 @@ class ToolExecutor:
         validated_args: BaseModel | None,
         context: ToolContext | None,
     ) -> Any:
+        if spec.sandbox_image is not None:
+            if self._sandbox is None:
+                raise RuntimeError("Docker tool sandbox is disabled")
+            payload = validated_args.model_dump(mode="json") if validated_args is not None else arguments
+            return await self._sandbox.execute(spec.sandbox_image, payload, context)
+
         if spec.args_schema is not None:
             if inspect.iscoroutinefunction(spec.handler):
                 return await spec.handler(validated_args, context)

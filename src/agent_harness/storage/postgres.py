@@ -1302,6 +1302,42 @@ class PostgresStorage(StorageBackend):
                 lease_token,
             )
 
+    async def fail_stale_runs(self, cutoff: datetime, limit: int = 1000) -> int:
+        """Fail RUNNING runs that have no lease and have not updated for a while.
+
+        Sync/SSE runs are not worker-leased. If the serving process crashes or a
+        client disconnects before cleanup, such rows would otherwise stay RUNNING
+        forever and keep consuming tenant concurrency quota.
+        """
+        async with self._admin_acquire() as conn:
+            rows = await conn.fetch(
+                """
+                WITH stale AS (
+                    SELECT run_id
+                    FROM harness_runs
+                    WHERE status = 'running'
+                      AND lease_owner IS NULL
+                      AND lease_expires_at IS NULL
+                      AND updated_at < $1
+                    ORDER BY updated_at ASC
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE harness_runs r
+                SET status = 'failed',
+                    error_code = 'RUN_ORPHANED',
+                    error_message = 'Run had no worker lease and stopped updating',
+                    completed_at = NOW(),
+                    updated_at = NOW()
+                FROM stale
+                WHERE r.run_id = stale.run_id
+                RETURNING r.run_id
+                """,
+                cutoff,
+                max(1, limit),
+            )
+        return len(rows)
+
     async def request_run_cancel(self, run_id: str) -> bool:
         async with self._acquire() as conn:
             updated = await conn.fetchval(

@@ -223,6 +223,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_RUN_TIMEOUT_SECONDS` | 180 | 单 run 墙钟上限 |
 | `HARNESS_MAX_CONSECUTIVE_REPEATS` | 2 | 相同工具+参数连续次数阈值 |
 | `HARNESS_SESSION_SINGLE_RUN` | true | 同一会话同时只允许一个活跃 run；并发创建返回 `409 SESSION_BUSY` |
+| `HARNESS_STALE_RUN_SECONDS` | 900 | 无 lease 的 RUNNING run 超过该时间由维护任务判失败 |
 | `HARNESS_CONTEXT_MAX_TOKENS` | 16000 | 单次上下文预算 |
 | `HARNESS_TOOL_OUTPUT_MAX_CHARS` | 4000 | 超长输出卸载阈值 |
 | `HARNESS_ENABLE_PII_REDACTION` | true | 是否启用 PII 网关 |
@@ -391,7 +392,9 @@ curl http://localhost:8000/metrics
 - **MaintenanceService**：默认每 60s 执行一次：
   - 清理超过 `HARNESS_IDEMPOTENCY_TTL_SECONDS` 的幂等记录；
   - 清理超过 `HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS` 的限流窗口；
-  - 将过期审批置为 `expired`、按 `HARNESS_APPROVAL_ESCALATION_SECONDS` 标记升级。
+  - 将过期审批置为 `expired`、按 `HARNESS_APPROVAL_ESCALATION_SECONDS` 标记升级；
+  - 将无 lease 且超过 `HARNESS_STALE_RUN_SECONDS` 未更新的 RUNNING run 置为
+    `failed/RUN_ORPHANED`（进程崩溃/客户端断连的兜底）。
 - **审批通知**：配置 `HARNESS_NOTIFICATION_WEBHOOK_URL` 后，
   `approval.required` / `approval.decided` 会 POST JSON 到外部 Webhook：
   ```json

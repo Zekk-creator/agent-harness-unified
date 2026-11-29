@@ -837,6 +837,25 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(loaded.cancel_requested)
         self.assertEqual(loaded.current_step, 7)
 
+    async def test_fail_stale_unleased_run(self) -> None:
+        session = await self.storage.create_session(Session(title="stale-pg"))
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE harness_runs SET updated_at = NOW() - INTERVAL '10 minutes' "
+                "WHERE run_id = $1",
+                run.run_id,
+            )
+        reaped = await self.storage.fail_stale_runs(
+            utc_now() - timedelta(seconds=60)
+        )
+        self.assertEqual(reaped, 1)
+        loaded = await self.storage.get_run(run.run_id)
+        self.assertEqual(loaded.status, RunStatus.FAILED)
+        self.assertEqual(loaded.error_code, "RUN_ORPHANED")
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "

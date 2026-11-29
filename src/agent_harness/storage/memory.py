@@ -704,6 +704,24 @@ class InMemoryStorage(StorageBackend):
                 run.lease_token = None
                 run.updated_at = utc_now()
 
+    async def fail_stale_runs(self, cutoff: datetime, limit: int = 1000) -> int:
+        async with self._lock:
+            victims = [
+                run
+                for run in self._runs.values()
+                if run.status == RunStatus.RUNNING
+                and run.lease_owner is None
+                and run.lease_expires_at is None
+                and run.updated_at < cutoff
+            ]
+            for run in sorted(victims, key=lambda item: item.updated_at)[: max(1, limit)]:
+                run.status = RunStatus.FAILED
+                run.error_code = "RUN_ORPHANED"
+                run.error_message = "Run had no worker lease and stopped updating"
+                run.completed_at = utc_now()
+                run.updated_at = run.completed_at
+            return min(len(victims), max(1, limit))
+
     async def request_run_cancel(self, run_id: str) -> bool:
         async with self._lock:
             run = self._runs.get(run_id)

@@ -190,6 +190,9 @@ class StorageBackend(ABC):
     @abstractmethod
     async def release_run_lease(self, run_id: str, worker_id: str, lease_token: str) -> None: ...
 
+    @abstractmethod
+    async def fail_stale_runs(self, cutoff: datetime, limit: int = 1000) -> int: ...
+
     # --- API idempotency ---
     @abstractmethod
     async def get_idempotency_record(

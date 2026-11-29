@@ -21,6 +21,7 @@ class MaintenanceService:
         idempotency_ttl_seconds: int = 86400,
         rate_limit_window_retention_seconds: int = 3600,
         approval_escalation_seconds: int = 0,
+        stale_run_seconds: int = 900,
     ) -> None:
         self.storage = storage
         self.interval_seconds = max(1, interval_seconds)
@@ -29,6 +30,7 @@ class MaintenanceService:
             0, rate_limit_window_retention_seconds
         )
         self.approval_escalation_seconds = max(0, approval_escalation_seconds)
+        self.stale_run_seconds = max(0, stale_run_seconds)
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -69,15 +71,26 @@ class MaintenanceService:
             approvals = await self.storage.expire_pending_approvals(
                 now, self.approval_escalation_seconds
             )
+            stale_runs = 0
+            if self.stale_run_seconds > 0:
+                stale_runs = await self.storage.fail_stale_runs(
+                    now - timedelta(seconds=self.stale_run_seconds)
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("maintenance run failed")
-            return {"idempotency": 0, "rate_windows": 0, "approvals": 0}
+            return {
+                "idempotency": 0,
+                "rate_windows": 0,
+                "approvals": 0,
+                "stale_runs": 0,
+            }
         result = {
             "idempotency": idempotency,
             "rate_windows": rate_windows,
             "approvals": approvals,
+            "stale_runs": stale_runs,
         }
         if any(result.values()):
             logger.info("maintenance cleaned: %s", result)

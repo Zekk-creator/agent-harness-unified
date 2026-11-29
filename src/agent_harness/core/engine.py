@@ -315,26 +315,32 @@ class AgentRuntime:
         await self.storage.append_message(session_id, user_msg, run_id=run_state.run_id)
         await self._persist_vault(session_id, vault)
 
-        yield StreamEvent(
-            event="run.started",
-            run_id=run_state.run_id,
-            step=0,
-            data={"session_id": session_id, "model": run_state.model},
-        )
+        try:
+            yield StreamEvent(
+                event="run.started",
+                run_id=run_state.run_id,
+                step=0,
+                data={"session_id": session_id, "model": run_state.model},
+            )
 
-        async for event in self._execute_loop(
-            run_state=run_state,
-            session=session,
-            vault=vault,
-            system_prompt=session.system_prompt,
-            temperature=(
-                run_state.temperature
-                if run_state.temperature is not None
-                else self._resolve_temperature(session, None)
-            ),
-            approved_tool_call_ids=set(),
-        ):
-            yield event
+            async for event in self._execute_loop(
+                run_state=run_state,
+                session=session,
+                vault=vault,
+                system_prompt=session.system_prompt,
+                temperature=(
+                    run_state.temperature
+                    if run_state.temperature is not None
+                    else self._resolve_temperature(session, None)
+                ),
+                approved_tool_call_ids=set(),
+            ):
+                yield event
+        finally:
+            # Client disconnected or the generator was closed mid-run: a
+            # sync/SSE run has no worker lease, so it would otherwise stay
+            # RUNNING forever and keep consuming tenant quota.
+            await self._abort_orphaned_run(run_state.run_id, "CLIENT_DISCONNECTED")
 
     async def resume_run(
         self,
@@ -556,6 +562,34 @@ class AgentRuntime:
             history=active,
             extra_instructions=summary or None,
         )
+
+    async def _abort_orphaned_run(self, run_id: str, reason: str) -> None:
+        """Best-effort terminal cleanup for a sync/SSE run with no lease."""
+        try:
+            loaded = await self.storage.get_run(run_id)
+            if loaded is None or loaded.status not in {
+                RunStatus.PENDING,
+                RunStatus.RUNNING,
+            }:
+                return
+            loaded.status = RunStatus.FAILED
+            loaded.error_code = "RUN_ABORTED"
+            loaded.error_message = reason
+            loaded.completed_at = utc_now()
+            loaded.updated_at = loaded.completed_at
+            try:
+                loaded = await self.storage.update_run(
+                    loaded, expected_version=loaded.version
+                )
+            except ConcurrencyConflictError:
+                # Another actor already finalized it; nothing to do.
+                return
+            session = await self.storage.get_session(loaded.session_id)
+            if session is not None:
+                await self._record_tenant_usage(session, loaded)
+            await self._save_checkpoint(loaded)
+        except Exception:
+            logger.warning("failed to abort orphaned run %s", run_id, exc_info=True)
 
     async def _acquire_execution_lock(self, run_state: RunState) -> tuple[RunState, str]:
         """Acquire a per-run resume lease using the optimistic version field.

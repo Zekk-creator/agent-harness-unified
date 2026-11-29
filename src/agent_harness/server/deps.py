@@ -68,6 +68,7 @@ class HarnessContainer:
                 approval_escalation_seconds=(
                     self.settings.runtime.approval_escalation_seconds
                 ),
+                stale_run_seconds=self.settings.stale_run_seconds,
             )
             await self.maintenance.start()
 

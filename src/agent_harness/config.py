@@ -144,6 +144,8 @@ class HarnessSettings:
     worker_heartbeat_interval_seconds: float = 0.0
     maintenance_enabled: bool = True
     maintenance_interval_seconds: int = 60
+    # 无 lease 的 RUNNING run（同步/SSE 进程崩溃或客户端断连）超过该时间判失败。
+    stale_run_seconds: int = 900
     idempotency_ttl_seconds: int = 86400
     rate_limit_window_retention_seconds: int = 3600
     notification_webhook_url: str = ""
@@ -183,6 +185,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
         ),
         maintenance_enabled=_env_bool("HARNESS_MAINTENANCE_ENABLED", True),
         maintenance_interval_seconds=_env_int("HARNESS_MAINTENANCE_INTERVAL_SECONDS", 60),
+        stale_run_seconds=_env_int("HARNESS_STALE_RUN_SECONDS", 900),
         idempotency_ttl_seconds=_env_int("HARNESS_IDEMPOTENCY_TTL_SECONDS", 86400),
         rate_limit_window_retention_seconds=_env_int(
             "HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS", 3600

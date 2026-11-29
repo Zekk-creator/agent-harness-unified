@@ -325,6 +325,11 @@ class InMemoryStorage(StorageBackend):
             session = self._sessions.get(session_id)
             if session is None or (tenant_id is not None and session.tenant_id != tenant_id):
                 return False
+            if self._has_active_runs_locked(session_id):
+                raise ConcurrencyConflictError(
+                    f"Session '{session_id}' still has active runs",
+                    code="SESSION_BUSY",
+                )
             return self._delete_session_locked(session_id)
 
     def _delete_session_locked(self, session_id: str) -> bool:

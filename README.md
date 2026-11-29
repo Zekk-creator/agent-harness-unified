@@ -798,7 +798,8 @@ uv run ruff check src tests
   流，客户端仍可轮询 run 状态。worker 丢失租约会取消本地执行协程，但已经发出的 provider/tool
   外部调用可能无法强制中止，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。
 - 租约 fencing 只保护 run 状态写入；失租 worker 仍可能完成一次在途调用并追加消息。
-- 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
+- 会话删除是硬删除，没有回收站/恢复；仍有 active run 的会话删除返回 `409 SESSION_BUSY`，
+  保留期清理同样跳过这些会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。`/metrics` 不要求
   API Key（tenant/tool 标签已做未知工具收敛），生产应只在内网/反代暴露；`/docs` 在 production 关闭。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。

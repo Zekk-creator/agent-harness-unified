@@ -696,6 +696,24 @@ class PostgresStorage(StorageBackend):
         async with self._acquire() as conn:
             async with conn.transaction():
                 await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext($1))", session_id
+                )
+                active = await conn.fetchval(
+                    """
+                    SELECT 1 FROM harness_runs
+                    WHERE session_id = $1
+                      AND status IN ('pending', 'running', 'waiting_approval')
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    session_id,
+                )
+                if active is not None:
+                    raise ConcurrencyConflictError(
+                        f"Session '{session_id}' still has active runs",
+                        code="SESSION_BUSY",
+                    )
+                await conn.execute(
                     """
                     DELETE FROM harness_idempotency_keys
                     WHERE run_id IN (

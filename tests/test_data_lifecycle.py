@@ -52,12 +52,26 @@ class TestDataLifecycleStorage(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(has_more)
         self.assertEqual([message.content for message in third], [f"m{i}" for i in range(0, 5)])
 
+    async def test_delete_active_session_is_rejected(self) -> None:
+        storage = InMemoryStorage()
+        session = await storage.create_session(Session(title="active-delete"))
+        await storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        from agent_harness.core.errors import ConcurrencyConflictError
+
+        with self.assertRaises(ConcurrencyConflictError):
+            await storage.delete_session(session.session_id)
+        self.assertIsNotNone(await storage.get_session(session.session_id))
+
     async def test_delete_session_cascades(self) -> None:
         storage = InMemoryStorage()
         session = await storage.create_session(Session(title="delete"))
         run = await storage.create_run(
             RunState(session_id=session.session_id, status=RunStatus.RUNNING)
         )
+        run.status = RunStatus.COMPLETED
+        await storage.update_run(run)
         await storage.append_message(
             session.session_id, Message(role=Role.USER, content="hello"), run_id=run.run_id
         )

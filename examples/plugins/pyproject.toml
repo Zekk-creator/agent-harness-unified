@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-harness-example-plugins"
+version = "0.1.0"
+description = "Example Agent Harness tool plugin."
+requires-python = ">=3.11"
+
+[project.entry-points."agent_harness.tools"]
+echo = "echo_tool:get_tools"
+
+[tool.setuptools]
+py-modules = ["echo_tool"]

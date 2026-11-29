@@ -59,8 +59,15 @@ class VaultKeyRotation:
                     result.skipped += 1
                     continue
                 if stored.get(VaultCipher.KEY_ID) == self.new_cipher.key_id:
-                    result.skipped += 1
-                    continue
+                    # Key id can be intentionally reused when rotating secret
+                    # material; only skip if the new cipher can actually read it.
+                    try:
+                        self.new_cipher.decrypt(stored)
+                    except ValueError:
+                        pass
+                    else:
+                        result.skipped += 1
+                        continue
                 try:
                     plaintext = self.old_cipher.decrypt(stored)
                 except ValueError:

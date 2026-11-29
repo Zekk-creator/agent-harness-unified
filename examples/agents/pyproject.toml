@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-harness-example-agents"
+version = "0.1.0"
+description = "Example Agent Harness AgentSpec package."
+requires-python = ">=3.11"
+
+[project.entry-points."agent_harness.agents"]
+ops = "ops_agent:get_agents"
+
+[tool.setuptools]
+py-modules = ["ops_agent"]

@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-harness}
       POSTGRES_DB: ${POSTGRES_DB:-agent_harness}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
@@ -17,7 +17,24 @@ services:
       timeout: 5s
       retries: 10
 
+  harness-migrate:
+    image: agent-harness:local
+    build:
+      context: .
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.11}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        PIP_TIMEOUT: ${PIP_TIMEOUT:-60}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HARNESS_POSTGRES_DSN: postgresql://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-agent_harness}
+    command: ["harness", "migrate", "--migrations-dir", "migrations"]
+    restart: "no"
+
   harness-api:
+    image: agent-harness:local
     build:
       context: .
       args:
@@ -28,8 +45,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      harness-migrate:
+        condition: service_completed_successfully
     environment:
-      HARNESS_ENV: ${HARNESS_ENV:-production}
+      HARNESS_ENV: ${HARNESS_ENV:-development}
       HARNESS_STORAGE_BACKEND: postgres
       HARNESS_POSTGRES_APP_DSN: ${HARNESS_POSTGRES_APP_DSN:-}
       HARNESS_POSTGRES_DSN: postgresql://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-agent_harness}

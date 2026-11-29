@@ -3,14 +3,24 @@
 Package this module and expose an entry point:
 
     [project.entry-points."agent_harness.tools"]
-    echo = "my_package.echo_tool:get_tools"
+    echo = "echo_tool:get_tools"
 """
 
 from __future__ import annotations
 
-from agent_harness import ToolContext, tool
+from pydantic import BaseModel
+
+from agent_harness import ToolContext, ToolSpec, tool
 
 
-@tool(name="echo", description="Echo text back to the model.")
-async def echo(text: str, ctx: ToolContext) -> str:
-    return text
+class EchoArgs(BaseModel):
+    text: str
+
+
+@tool(name="echo", description="Echo text back to the model.", args_schema=EchoArgs)
+async def echo(args: EchoArgs, ctx: ToolContext) -> str:
+    return args.text
+
+
+def get_tools() -> list[ToolSpec]:
+    return [echo]

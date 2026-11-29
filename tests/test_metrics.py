@@ -62,6 +62,14 @@ class TestMetricsHTTP(unittest.TestCase):
         self.assertIn('path="/v1/sessions"', text)
         self.assertIn("harness_http_request_duration_seconds_bucket", text)
 
+    def test_unmatched_paths_do_not_explode_label_cardinality(self) -> None:
+        self.client.get("/v1/not-a-real-route/abc")
+        self.client.get("/v1/not-a-real-route/def")
+        text = self.client.get("/metrics").text
+        self.assertIn('path="__unmatched__"', text)
+        self.assertNotIn("/v1/not-a-real-route/abc", text)
+        self.assertNotIn("/v1/not-a-real-route/def", text)
+
     def test_run_tool_and_token_metrics(self) -> None:
         self.provider.enqueue(
             ModelResponse(

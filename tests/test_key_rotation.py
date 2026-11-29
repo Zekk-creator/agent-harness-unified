@@ -60,6 +60,19 @@ class TestKMSProvider(unittest.TestCase):
 
 
 class TestVaultRotation(unittest.IsolatedAsyncioTestCase):
+    async def test_rotate_same_key_id_with_new_secret(self) -> None:
+        storage = InMemoryStorage()
+        old = VaultCipher("old-secret", key_id="v1")
+        new = VaultCipher("new-secret", key_id="v1")
+        session = await storage.create_session(Session(title="same-id"))
+        await storage.save_session_vault(session.session_id, old.encrypt(VAULT))
+
+        result = await VaultKeyRotation(storage, old, new).run()
+        self.assertEqual(result.rotated, 1)
+        self.assertEqual(result.skipped, 0)
+        stored = await storage.get_session(session.session_id)
+        self.assertEqual(new.decrypt(stored.pii_vault), VAULT)
+
     async def test_rotate_old_and_plaintext_vaults(self) -> None:
         storage = InMemoryStorage()
         old = VaultCipher("old-secret", key_id="v1")

@@ -93,6 +93,9 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
+镜像使用 `uv.lock` 冻结依赖、以非 root 用户运行，并带健康检查；compose 会在 API 启动前
+执行 `harness-migrate` 服务，已有数据卷升级时也会重放 migration（migration 必须保持幂等）。
+
 国内网络如果拉取 PyPI 超时，可以覆盖构建参数：
 
 ```bash
@@ -397,8 +400,9 @@ curl http://localhost:8000/metrics
 
 ## 可靠性 / 后台维护
 
-- **Worker heartbeat**：长任务执行期间按 `HARNESS_WORKER_LEASE_SECONDS / 3`
-  （或显式 `HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS`）续租；租约丢失会停止续租并记录告警日志。
+- **Worker heartbeat**：长任务执行期间按租约的 1/3（或显式
+  `HARNESS_WORKER_HEARTBEAT_INTERVAL_SECONDS`，且始终小于租约）续租；租约丢失会取消本地执行并
+  交给新 owner，避免旧 worker 继续跑写。
 - **MaintenanceService**：默认每 60s 执行一次：
   - 清理超过 `HARNESS_IDEMPOTENCY_TTL_SECONDS` 的幂等记录；
   - 清理超过 `HARNESS_RATE_LIMIT_WINDOW_RETENTION_SECONDS` 的限流窗口；
@@ -523,7 +527,7 @@ Authorization: Bearer {HARNESS_KMS_TOKEN}
 - 申请人审批自己的请求 → `403 APPROVAL_SELF_REVIEW`（仅平台管理员可覆盖）；
 - 审批过期后 decide/resume → `410 APPROVAL_EXPIRED`；
 - `approver`（`HARNESS_APPROVAL_APPROVER_ROLE`）和 `admin` 可跨用户读取/处理审批；
-- 审批列表在读取时惰性过期/升级；尚未做独立后台 sweeper 和外部通知。
+- 审批列表在读取时惰性过期/升级；维护任务也会周期处理过期/升级；外部邮件/IM 通知尚未接入。
 
 ## 认证与租户隔离
 
@@ -651,7 +655,7 @@ async def sync_order(order_id: str) -> dict[str, str]:
 ## KMS
 
 - `HARNESS_KMS_PROVIDER=http`：通用 HTTP 契约 `GET /keys/{key_id}`；
-- `HARNESS_KMS_PROVIDER=aws`：AWS KMS envelope encryption：
+- `HARNESS_KMS_PROVIDER=aws`：AWS KMS envelope encryption（安装 `agent-harness[aws]`）：
   - 每次写入调用 `GenerateDataKey` 生成数据密钥；
   - vault 用数据密钥加密，KMS 包裹的数据密钥随密文保存；
   - 读取时 `Decrypt` 解包数据密钥，再解 vault；
@@ -745,8 +749,6 @@ uv run ruff check src tests
   owner/CLI 写入绕过 RLS，app 角色读取受策略约束。
 - allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
   需要完全禁用 inline 会话时，应在网关/认证层另加控制。
-- allowlist 只约束 AgentSpec 绑定；legacy inline 会话（不带 `agent_id`）不受 Agent 白名单限制。
-  需要完全禁用 inline 会话时，应在网关/认证层另加控制。
 - Session 快照存 JSONB（含 prompt/tools/model/limits）；`GET /v1/sessions/{id}` 只返回
   `agent_id`/`agent_version`/`agent_spec_hash`，完整快照通过
   `GET /v1/sessions/{id}/agent` 查看（受会话权限保护）。`AgentSpec.metadata` 未加密，不要放密钥。
@@ -762,15 +764,18 @@ uv run ruff check src tests
 - 同一会话默认串行执行（`HARNESS_SESSION_SINGLE_RUN=true`）：并发创建第二个活跃 run 返回
   `409 SESSION_BUSY`；这是为了避免并发 run 覆盖会话级 PII vault 与摘要。
 - 并发配额检查是“先 count 再创建”，高并发下存在少量竞态；后续可加租户级 advisory lock。
-- 异步 run 没有事件持久化/SSE 重放，客户端需轮询；worker 丢失租约后无法中断已发出的
-  provider/tool 调用，工具副作用仍需业务侧用 `ctx.idempotency_key` 做幂等。
+- 异步 run 没有事件持久化/SSE 重放，客户端需轮询；worker 丢失租约会取消本地执行协程，
+  但已经发出的 provider/tool 外部调用可能无法强制中止，工具副作用仍需业务侧用
+  `ctx.idempotency_key` 做幂等。
 - 租约 fencing 只保护 run 状态写入；失租 worker 仍可能完成一次在途调用并追加消息。
 - 会话删除是硬删除，没有回收站/恢复；保留期清理会跳过仍有 active run 的会话。
 - 指标为进程内聚合，进程重启会清零；多副本需要 Prometheus 侧聚合。
 - Webhook 通知是 best-effort，没有持久化 outbox/重试；维护任务是进程内周期执行，多副本会重复执行。
 - Python SDK 目前是同步客户端；插件通过 entry point 加载，插件本身需要安装在运行环境里。
 - RLS 策略需要非 owner 数据库角色才生效；当前开发默认 owner 会绕过策略。
-- AWS KMS adapter 需要额外安装 boto3；HTTP KMS 契约仍是默认路径，真实 AWS 尚未验收。
+- AWS KMS adapter 需要安装 `agent-harness[aws]`（boto3）；HTTP KMS 契约仍是默认路径，真实 AWS 尚未验收。
+- vault 轮换 CLI 目前只支持本地 secret/Fernet keyring；AWS KMS envelope 密文的轮换需要按
+  KMS key 版本流程单独处理（见 `VaultCipher`）。
 - JWT 用户隔离只对 `auth_type=jwt` 生效；DB API Key 仍是租户级访问。JWKS 缓存由 PyJWT 管理。
 - 审批过期/升级由维护任务处理，也可在读取时惰性兜底；外部通知（邮件/IM）尚未接入。
 - vault 轮换是批量重加密，不是在线双写；轮换期间若有 run 用旧 key 写回，需要再跑一次或短暂停写。

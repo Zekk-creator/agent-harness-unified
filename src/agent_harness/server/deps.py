@@ -137,6 +137,11 @@ def build_container(
         if cfg.plugins_enabled:
             tool_registry.register_many(load_plugin_tools())
 
+    if not cfg.runtime.docker_tool_sandbox_enabled and any(
+        spec.sandbox_image is not None for spec in tool_registry.list_specs()
+    ):
+        raise ValueError("Docker tool sandbox is disabled but isolated tools are registered")
+
     if agent_registry is None:
         agent_registry = AgentSpecRegistry()
         agent_registry.register_many(load_agent_specs())

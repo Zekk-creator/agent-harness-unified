@@ -139,6 +139,7 @@ class AgentRuntime:
             self.tool_registry,
             context_manager=self.context_manager,
             pii_sanitizer=self.pii_sanitizer,
+            sandbox_enabled=self.settings.docker_tool_sandbox_enabled,
         )
         self.pipeline = MiddlewarePipeline(
             middlewares

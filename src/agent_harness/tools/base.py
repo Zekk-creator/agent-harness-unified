@@ -80,7 +80,7 @@ def build_parameters_schema(fn: Callable[..., Any]) -> dict[str, Any]:
 class ToolSpec:
     name: str
     description: str
-    handler: Callable[..., Any]
+    handler: Callable[..., Any] | None = None
     parameters_schema: dict[str, Any] = field(default_factory=dict)
     args_schema: type[BaseModel] | None = None
     risk_level: RiskLevel = RiskLevel.LOW
@@ -91,6 +91,7 @@ class ToolSpec:
     timeout_seconds: float = 30.0
     max_retries: int = 1
     retry_backoff_seconds: float = 0.25
+    sandbox_image: str | None = None
 
     def to_openai_tool(self) -> dict[str, Any]:
         if self.args_schema is not None:
@@ -113,6 +114,7 @@ class ToolSpec:
             "description": self.description,
             "risk_level": self.risk_level.value,
             "requires_approval": self.requires_approval,
+            "isolated": self.sandbox_image is not None,
             "required_roles": list(self.required_roles),
             "idempotent": self.idempotent,
             "system": self.system,

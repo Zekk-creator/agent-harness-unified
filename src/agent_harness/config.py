@@ -108,6 +108,7 @@ class RuntimeSettings:
     approval_timeout_seconds: int = 3600
     approval_escalation_seconds: int = 0
     approval_approver_role: str = "approver"
+    docker_tool_sandbox_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -387,6 +388,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             kms_aws_region=os.getenv("HARNESS_KMS_AWS_REGION", ""),
             kms_timeout_seconds=_env_float("HARNESS_KMS_TIMEOUT_SECONDS", 5.0),
             enable_pii_redaction=_env_bool("HARNESS_ENABLE_PII_REDACTION", True),
+            docker_tool_sandbox_enabled=_env_bool("HARNESS_DOCKER_TOOL_SANDBOX_ENABLED", False),
             enable_summary_compaction=_env_bool("HARNESS_ENABLE_SUMMARY_COMPACTION", True),
             require_approval_for_high_risk=_env_bool(
                 "HARNESS_REQUIRE_APPROVAL_FOR_HIGH_RISK", True

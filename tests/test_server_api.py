@@ -73,6 +73,8 @@ class TestFastAPIServer(unittest.TestCase):
         self.assertIn("event: run.started", sse_resp.text)
         self.assertIn("event: token.delta", sse_resp.text)
         self.assertIn("event: run.completed", sse_resp.text)
+        self.assertEqual(sse_resp.headers.get("cache-control"), "no-cache")
+        self.assertEqual(sse_resp.headers.get("x-accel-buffering"), "no")
 
         # 3. Trigger HITL approval pause & resume via API
         self.provider.enqueue(

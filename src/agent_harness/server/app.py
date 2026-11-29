@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from agent_harness.core.api_keys import hash_api_key
@@ -62,6 +63,11 @@ from agent_harness.server.schemas import (
 
 
 logger = logging.getLogger("agent_harness.server")
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
 # User-controlled metadata must never be able to forge harness-internal state
 # such as compaction instructions, budgets, trace ids or the resume lock.
@@ -105,6 +111,23 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.container = app_container
+    if app_container.settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(app_container.settings.cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "X-API-Key",
+                "X-Tenant-Id",
+                "X-User-Id",
+                "X-User-Roles",
+                "Idempotency-Key",
+                "Content-Type",
+            ],
+            expose_headers=["Retry-After"],
+        )
     jwt_verifier = (
         JWTVerifier(app_container.settings.jwt)
         if app_container.settings.jwt.enabled
@@ -1152,7 +1175,9 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                     "Idempotency-Key is already in progress; retry after the run finishes"
                 )
             return StreamingResponse(
-                idempotent_replay(existing), media_type="text/event-stream"
+                idempotent_replay(existing),
+                media_type="text/event-stream",
+                headers=_SSE_HEADERS,
             )
         try:
             app_container.runtime.check_session_roles(session, effective_roles)
@@ -1178,7 +1203,11 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                         request, session, reserved_run_id
                     )
 
-        return StreamingResponse(event_generator(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
 
     @app.get("/v1/runs/{run_id}")
     async def get_run(run_id: str, request: Request) -> dict[str, Any]:

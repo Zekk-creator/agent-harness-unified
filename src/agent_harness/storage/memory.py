@@ -453,6 +453,12 @@ class InMemoryStorage(StorageBackend):
             updated.lease_owner = existing.lease_owner
             updated.lease_expires_at = existing.lease_expires_at
             updated.lease_token = existing.lease_token
+            # Cancellation is sticky: a stale state write must never clear a
+            # concurrent operator cancel request.
+            updated.cancel_requested = (
+                existing.cancel_requested or run.cancel_requested
+            )
+            updated.cancelled_at = existing.cancelled_at or run.cancelled_at
             updated.attempts = existing.attempts
             updated.version = existing.version + 1
             updated.updated_at = utc_now()

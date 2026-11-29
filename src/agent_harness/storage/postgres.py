@@ -881,8 +881,8 @@ class PostgresStorage(StorageBackend):
                     metadata = $9::jsonb,
                     updated_at = $10,
                     completed_at = $11,
-                    cancel_requested = $12,
-                    cancelled_at = $13
+                    cancel_requested = cancel_requested OR $12,
+                    cancelled_at = COALESCE(cancelled_at, $13)
                 WHERE run_id = $1
                   AND ($14::int IS NULL OR version = $14)
                   AND ($15::text IS NULL OR lease_token = $15)

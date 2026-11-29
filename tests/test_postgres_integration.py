@@ -823,6 +823,20 @@ class TestPostgresIntegration(unittest.IsolatedAsyncioTestCase):
         finally:
             await single_pool.close()
 
+    async def test_stale_update_does_not_clear_cancel_flag(self) -> None:
+        session = await self.storage.create_session(Session(title="cancel-sticky"))
+        run = await self.storage.create_run(
+            RunState(session_id=session.session_id, status=RunStatus.RUNNING)
+        )
+        stale = await self.storage.get_run(run.run_id)
+        self.assertTrue(await self.storage.request_run_cancel(run.run_id))
+        stale.current_step = 7
+        stale.cancel_requested = False
+        await self.storage.update_run(stale)
+        loaded = await self.storage.get_run(run.run_id)
+        self.assertTrue(loaded.cancel_requested)
+        self.assertEqual(loaded.current_step, 7)
+
     async def test_app_role_with_tenant_context(self) -> None:
         await self.pool.execute(
             "INSERT INTO harness_agent_specs (agent_id, version, spec) "

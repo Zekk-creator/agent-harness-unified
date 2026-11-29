@@ -34,12 +34,39 @@ class TestCORS(unittest.TestCase):
         )
         self.assertEqual(response.headers.get("access-control-allow-origin"), "https://ui.example")
 
+    def test_preflight_is_not_blocked_by_auth(self) -> None:
+        container = build_container(
+            settings=HarnessSettings(
+                storage_backend="memory",
+                provider="mock",
+                worker_enabled=False,
+                auth_required=True,
+                cors_origins=("https://ui.example",),
+            ),
+            storage=InMemoryStorage(),
+            provider=MockProvider(),
+        )
+        client = TestClient(create_app(container))
+        response = client.options(
+            "/v1/sessions",
+            headers={
+                "Origin": "https://ui.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers.get("access-control-allow-origin"),
+            "https://ui.example",
+        )
+
     def test_unconfigured_origin_is_not_allowed(self) -> None:
         client = self._client(())
         response = client.get(
             "/healthz", headers={"Origin": "https://ui.example"}
         )
         self.assertIsNone(response.headers.get("access-control-allow-origin"))
+        self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
 
 
 if __name__ == "__main__":

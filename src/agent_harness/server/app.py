@@ -165,7 +165,8 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
             return False
         roles = principal.get("roles", ())
         return (
-            app_container.settings.jwt.admin_role in roles
+            principal_is_platform_admin(principal)
+            or app_container.settings.jwt.admin_role in roles
             or app_container.settings.runtime.approval_approver_role in roles
         )
 
@@ -501,6 +502,13 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
     @app.middleware("http")
     async def api_key_guard(request: Request, call_next):
         settings = app_container.settings
+        # Browser CORS preflight carries no credentials; let CORSMiddleware
+        # answer it instead of returning 401.
+        if (
+            request.method == "OPTIONS"
+            and request.headers.get("Access-Control-Request-Method")
+        ):
+            return await call_next(request)
         if not request.url.path.startswith("/v1"):
             return await call_next(request)
         required = (
@@ -653,6 +661,35 @@ def create_app(container: HarnessContainer | None = None) -> FastAPI:
                 if response.status_code >= 500:
                     span.set_status(Status(StatusCode.ERROR))
                 return response
+
+    @app.middleware("http")
+    async def request_size_middleware(request: Request, call_next):
+        raw_length = request.headers.get("content-length")
+        if raw_length:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                length = 0
+            if length > app_container.settings.max_request_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "code": "REQUEST_TOO_LARGE",
+                            "message": "request body exceeds HARNESS_MAX_REQUEST_BYTES",
+                            "details": {"limit": app_container.settings.max_request_bytes},
+                        }
+                    },
+                )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
 
     @app.middleware("http")
     async def metrics_middleware(request: Request, call_next):

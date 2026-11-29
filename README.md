@@ -243,6 +243,7 @@ curl -X POST http://localhost:8000/v1/admin/agents/ops-copilot/2/enable
 | `HARNESS_AUTH_REQUIRED` | false | 强制鉴权（per-tenant DB Key 或 legacy 全局 Key） |
 | `HARNESS_PLATFORM_ADMIN_ROLE` | platform-admin | 全局 Agent 目录的平台管理角色；租户 admin Key 不继承 |
 | `HARNESS_CORS_ORIGINS` | 空 | 逗号分隔的浏览器 Origin；空则关闭 CORS |
+| `HARNESS_MAX_REQUEST_BYTES` | 1000000 | HTTP 请求体上限（字节） |
 | `HARNESS_API_KEY` | 空 | 非空时启用 legacy 全局 API Key 鉴权，并要求租户头 |
 | `HARNESS_JWT_ENABLED` | false | 启用用户级 JWT/OIDC 验签 |
 | `HARNESS_SECRET_KEY` | 空 | PII vault 落盘加密密钥；生产必须设置高熵值 |

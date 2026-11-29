@@ -143,6 +143,7 @@ class HarnessSettings:
     api_key: str = ""
     auth_required: bool = False
     cors_origins: tuple[str, ...] = ()
+    max_request_bytes: int = 1_000_000
     # Global AgentSpec catalog is platform-level, not tenant-level: only this
     # role (or the deployment-wide legacy API key) may publish/disable agents.
     platform_admin_role: str = "platform-admin"
@@ -209,6 +210,12 @@ class HarnessSettings:
                 errors.append(f"{name} must be >= 1")
         if self.runtime.run_timeout_seconds <= 0:
             errors.append("HARNESS_RUN_TIMEOUT_SECONDS must be > 0")
+        if self.runtime.approval_timeout_seconds < 0:
+            errors.append("HARNESS_APPROVAL_TIMEOUT_SECONDS must be >= 0")
+        if self.runtime.approval_escalation_seconds < 0:
+            errors.append("HARNESS_APPROVAL_ESCALATION_SECONDS must be >= 0")
+        if self.runtime.kms_timeout_seconds <= 0:
+            errors.append("HARNESS_KMS_TIMEOUT_SECONDS must be > 0")
         if self.worker_poll_interval <= 0:
             errors.append("HARNESS_WORKER_POLL_INTERVAL must be > 0")
         if self.worker_heartbeat_interval_seconds < 0:
@@ -227,6 +234,8 @@ class HarnessSettings:
         ):
             if value < 0:
                 errors.append(f"{name} must be >= 0")
+        if self.max_request_bytes < 1:
+            errors.append("HARNESS_MAX_REQUEST_BYTES must be >= 1")
         if self.openai.timeout_seconds <= 0:
             errors.append("HARNESS_OPENAI_TIMEOUT_SECONDS must be > 0")
         if self.openai.max_retries < 0:
@@ -293,6 +302,7 @@ def load_settings(dotenv_path: str | Path | None = ".env") -> HarnessSettings:
             for item in os.getenv("HARNESS_CORS_ORIGINS", "").split(",")
             if item.strip()
         ),
+        max_request_bytes=_env_int("HARNESS_MAX_REQUEST_BYTES", 1_000_000),
         platform_admin_role=os.getenv(
             "HARNESS_PLATFORM_ADMIN_ROLE", "platform-admin"
         ).strip()

@@ -49,6 +49,15 @@ class TestInputLimits(unittest.TestCase):
             response = self.client.post("/v1/runs", json=payload)
             self.assertEqual(response.status_code, 422, payload)
 
+    def test_oversized_body_is_rejected_before_parsing(self) -> None:
+        response = self.client.post(
+            "/v1/runs",
+            content=b"x" * 1_000_001,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["error"]["code"], "REQUEST_TOO_LARGE")
+
     def test_oversized_session_fields_and_limit_are_rejected(self) -> None:
         self.assertEqual(
             self.client.post(
